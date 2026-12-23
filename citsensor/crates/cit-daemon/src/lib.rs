@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Clean-room `CitSensorService` daemon library and host-testable runtime.
+
+pub mod aidl_service;
+pub mod ffi;
+pub mod ops;
+pub mod workers;

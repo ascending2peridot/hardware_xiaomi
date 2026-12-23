@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+aidl_interface {
+    name: "vendor.xiaomi.sensor.citsensorservice",
+    owner: "xiaomi",
+    vendor_available: true,
+    stability: "vintf",
+    srcs: [
+        "vendor/xiaomi/sensor/citsensorservice/ICitSensorService.aidl",
+    ],
+    // Freeze version 1 in Soong via:
+    //   m vendor.xiaomi.sensor.citsensorservice-freeze-api
+    // which creates aidl_api/vendor.xiaomi.sensor.citsensorservice/1/ and .hash.
+    versions_with_info: [
+        {
+            version: "1",
+            imports: [],
+        },
+    ],
+    backend: {
+        cpp: {
+            enabled: false,
+        },
+        java: {
+            enabled: false,
+        },
+        ndk: {
+            enabled: true,
+        },
+        rust: {
+            enabled: true,
+        },
+    },
+}

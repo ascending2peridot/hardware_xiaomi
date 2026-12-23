@@ -1,0 +1,352 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Host end-to-end integration tests for `cit-daemon`:
+//! - All 16 ICitSensorService methods + F1..F8 security negative tests
+//! - Explicit `-ENOTSUP (-95)` enforcement for F6 / darkcal methods
+//! - Full pipeline: DisplayInfo -> CWB double-buffer (Q-04) -> parseRgbData -> White_test -> process -> QSH set_lux
+
+use cit_core::config::{parse_light_sensor_cali, parse_light_sensor_config, PanelId};
+use cit_core::cwb_tracker::CwbAcquireError;
+use cit_core::hall::{InputEvent, EV_SW, SW_LID};
+use cit_core::model_loader::{load_rgb_geom_file, load_white_models_file};
+use cit_core::persistence::write_atomic;
+use cit_daemon::aidl_service::{
+    CitServiceCore, CwbDumpRequest, RuntimeConfigSnapshot, ERR_INVAL, ERR_NOT_SUP, ERR_OK,
+    LOCAL_CFG_CHANNEL_COEF, LOCAL_CFG_CHANNEL_SCALE,
+};
+use cit_daemon::ops::CitOps;
+use cit_daemon::workers::{PipelineEngine, QshWorkerHandle};
+use cit_qsh::proto::{OemConfigEvent, Suid, OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID};
+use cit_qsh::transport::{OemAck, QshTransport, TransportError};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../../..")
+        .canonicalize()
+        .expect("repo root")
+}
+
+struct FakeCitOps {
+    max_brightness: i32,
+    written_brightness: AtomicI32,
+    write_count: AtomicU64,
+    submitted_handles: Mutex<Vec<u64>>,
+    cwb_trigger_enabled: AtomicBool,
+    hall_path: PathBuf,
+    now_ns: AtomicU64,
+}
+
+impl FakeCitOps {
+    fn new(hall_path: PathBuf) -> Self {
+        Self {
+            max_brightness: 2047,
+            written_brightness: AtomicI32::new(-1),
+            write_count: AtomicU64::new(0),
+            submitted_handles: Mutex::new(Vec::new()),
+            cwb_trigger_enabled: AtomicBool::new(true),
+            hall_path,
+            now_ns: AtomicU64::new(1_000_000_000),
+        }
+    }
+}
+
+impl CitOps for FakeCitOps {
+    fn submit_cwb_buffer(&self, handle_id: u64) -> Result<(), i32> {
+        self.submitted_handles.lock().unwrap().push(handle_id);
+        Ok(())
+    }
+
+    fn set_cwb_trigger_enabled(&self, enabled: bool) {
+        self.cwb_trigger_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    fn read_max_brightness(&self) -> Result<i32, i32> {
+        Ok(self.max_brightness)
+    }
+
+    fn write_brightness(&self, value: i32) -> Result<(), i32> {
+        self.written_brightness.store(value, Ordering::SeqCst);
+        self.write_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn read_panel_id(&self) -> PanelId {
+        PanelId::PanelB
+    }
+
+    fn hall_device_path(&self) -> PathBuf {
+        self.hall_path.clone()
+    }
+
+    fn monotonic_time_ns(&self) -> u64 {
+        self.now_ns.fetch_add(10_000_000, Ordering::SeqCst)
+    }
+}
+
+#[derive(Default, Clone)]
+struct RecordingQsh {
+    lux_log: Arc<Mutex<Vec<f32>>>,
+    backlight_log: Arc<Mutex<Vec<u32>>>,
+}
+
+impl QshTransport for RecordingQsh {
+    fn set_lux(&mut self, lux: f32) -> Result<OemAck, TransportError> {
+        self.lux_log.lock().unwrap().push(lux);
+        Ok(OemAck {
+            txn_id: 1,
+            report_id: 100,
+            event: OemConfigEvent {
+                suid: Suid::PERIDOT_DEFAULT,
+                event_msg_id: OEM_CONFIG_EVENT_MSG_ID,
+                timestamp: 1,
+                status: 1,
+                cmd: OEM_CMD_SET_LUX,
+            },
+        })
+    }
+
+    fn set_backlight(&mut self, state: u32) -> Result<OemAck, TransportError> {
+        self.backlight_log.lock().unwrap().push(state);
+        Ok(OemAck {
+            txn_id: 1,
+            report_id: 101,
+            event: OemConfigEvent {
+                suid: Suid::PERIDOT_DEFAULT,
+                event_msg_id: OEM_CONFIG_EVENT_MSG_ID,
+                timestamp: 1,
+                status: 1,
+                cmd: OEM_CMD_SET_BACKLIGHT,
+            },
+        })
+    }
+}
+
+fn load_real_snapshot() -> RuntimeConfigSnapshot {
+    let cfg = parse_light_sensor_config(
+        &fs::read_to_string(
+            repo_root().join("vendor/xiaomi/peridot/proprietary/odm/etc/sensors/config/lightSensorConfig.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cali = parse_light_sensor_cali(
+        &fs::read_to_string(
+            repo_root().join("docs/citsensor/evidencias-runtime/107-lightSensorCali.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    RuntimeConfigSnapshot {
+        config: cfg,
+        cali: Some(cali),
+    }
+}
+
+#[test]
+fn test_all_16_aidl_methods_and_security_fixes_f1_to_f8() {
+    let tmp = std::env::temp_dir().join(format!("cit_daemon_test_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let hall_file = tmp.join("hall_ev");
+    let ev = InputEvent {
+        tv_sec: 1,
+        tv_usec: 2,
+        kind: EV_SW,
+        code: SW_LID,
+        value: 1,
+    };
+    write_atomic(&hall_file, &ev.to_le_bytes()).unwrap();
+
+    let ops = Arc::new(FakeCitOps::new(hall_file));
+    let (cwb_tx, cwb_rx) = mpsc::sync_channel(8);
+    let svc = CitServiceCore::new(ops.clone(), load_real_snapshot(), cwb_tx);
+
+    // Tx 1 & 2: Hall (F8 safe O_RDONLY + Mutex)
+    assert_eq!(svc.get_hall_event(), -1); // not initialized yet
+    assert_eq!(svc.init_hall_socket(true), ERR_OK);
+    assert_eq!(svc.get_hall_event(), 1);
+    assert_eq!(svc.get_hall_event(), 3); // EOF
+    assert_eq!(svc.init_hall_socket(false), ERR_OK);
+    assert_eq!(svc.get_hall_event(), -1);
+
+    // Tx 3, 4, 7, 8, 14, 15: Out-of-MVP methods MUST return -ENOTSUP (-95), never silent stock 0!
+    assert_eq!(svc.calibrate(5, 1), ERR_NOT_SUP);
+    assert_eq!(svc.channel_calibrate(5, 0, 1.0), ERR_NOT_SUP);
+    assert_eq!(svc.selftest(5, 1), ERR_NOT_SUP);
+    assert_eq!(svc.collect_data(5), ERR_NOT_SUP); // F5 disabled
+    let mut sn = vec![0u16; 16];
+    assert_eq!(svc.get_sensor_sn(5, &mut sn), ERR_NOT_SUP);
+    assert_eq!(svc.get_reg_data(5), ERR_NOT_SUP);
+
+    // Tx 5: getConfig (F1 OOB guard + valid local reads + QSH registry -ENOTSUP)
+    let mut buf = vec![0.0f32; 4];
+    assert_eq!(svc.get_config(5, &mut buf, LOCAL_CFG_CHANNEL_COEF, 10), ERR_INVAL); // OOB rejected!
+    assert_eq!(svc.get_config(5, &mut buf, LOCAL_CFG_CHANNEL_COEF, -1), ERR_INVAL);
+    assert_eq!(svc.get_config(5, &mut buf, LOCAL_CFG_CHANNEL_COEF, 4), ERR_OK);
+    assert_eq!(buf[0], 1.297f32);
+    assert_eq!(svc.get_config(5, &mut buf, LOCAL_CFG_CHANNEL_SCALE, 1), ERR_OK);
+    assert_eq!(buf[0], 1.033781f32);
+    assert_eq!(svc.get_config(5, &mut buf, 99, 1), ERR_NOT_SUP);
+
+    // Tx 6: setConfig
+    assert_eq!(svc.set_config(5, LOCAL_CFG_CHANNEL_SCALE, f32::NAN), ERR_INVAL);
+    assert_eq!(svc.set_config(5, LOCAL_CFG_CHANNEL_SCALE, 1.05), ERR_OK);
+    assert_eq!(svc.set_config(5, 99, 1.0), ERR_NOT_SUP);
+
+    // Tx 9: triggerCwbDump
+    assert_eq!(svc.trigger_cwb_dump(1, 300, false), ERR_OK); // sensorType != 0 ignored
+    assert!(cwb_rx.try_recv().is_err());
+    assert_eq!(svc.trigger_cwb_dump(0, 300, true), ERR_OK);
+    assert_eq!(
+        cwb_rx.try_recv().unwrap(),
+        CwbDumpRequest {
+            brightness: 300,
+            force: true
+        }
+    );
+
+    // Tx 10 & 11: enableCitSensorServiceLog + getCalibrated
+    svc.enable_log(true);
+    assert!(svc.verbose_enabled());
+    assert_eq!(svc.get_calibrated(), "0");
+
+    // Tx 12: setBrightness (F3 security fix: reject invalid WITHOUT writing sysfs)
+    assert_eq!(svc.set_brightness(-1), ERR_INVAL);
+    assert_eq!(svc.set_brightness(2048), ERR_INVAL);
+    assert_eq!(ops.write_count.load(Ordering::SeqCst), 0);
+    assert_eq!(svc.set_brightness(512), ERR_OK);
+    assert_eq!(ops.written_brightness.load(Ordering::SeqCst), 512);
+    assert_eq!(ops.write_count.load(Ordering::SeqCst), 1);
+
+    // Tx 13: setArrayConfig (F2 OOB read guard)
+    let mut arr = vec![1.0f32; 4];
+    assert_eq!(svc.set_array_config(5, &mut arr, 10), ERR_INVAL); // length > data.len()
+    assert_eq!(svc.set_array_config(5, &mut arr, -1), ERR_INVAL);
+    assert_eq!(svc.set_array_config(5, &mut arr, 64), ERR_INVAL); // > 63
+    assert_eq!(svc.set_array_config(5, &mut arr, 4), ERR_NOT_SUP);
+
+    // Tx 16: misCheck (explicitly disabled without libmisight)
+    svc.mis_check();
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
+    let ops = Arc::new(FakeCitOps::new(PathBuf::from("/dev/null")));
+    let (cwb_tx, _cwb_rx) = mpsc::sync_channel(8);
+    let svc = CitServiceCore::new(ops.clone(), load_real_snapshot(), cwb_tx);
+
+    let models = Arc::new(
+        load_white_models_file(
+            &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_white_model.bin"),
+        )
+        .unwrap(),
+    );
+    let geom = load_rgb_geom_file(
+        &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_rgb_geom.bin"),
+    )
+    .unwrap();
+
+    let mut engine = PipelineEngine::new(PanelId::PanelB, &svc, models, &geom, &[17, 18]).unwrap();
+    let mut qsh = RecordingQsh::default();
+
+    // 1. Screen turns ON (0 -> 1): sends set_backlight(1) and arms single-frame drop.
+    engine
+        .handle_display_info(&[-1, -1, -1, -1, 0, 1, -1, 0, 0, 0], ops.as_ref(), &mut qsh)
+        .unwrap();
+    assert_eq!(*qsh.backlight_log.lock().unwrap(), vec![1]);
+
+    // First CWB dump after screen_on is dropped (`63-logcat-display-real.txt`).
+    assert_eq!(
+        engine
+            .request_cwb_dump(
+                CwbDumpRequest {
+                    brightness: 269,
+                    force: false
+                },
+                ops.as_ref()
+            )
+            .unwrap(),
+        None
+    );
+
+    // Next two CWB submits acquire handles 17 and 18 (double-buffering); 3rd rejected (Q-04!).
+    let (_, h0) = engine
+        .request_cwb_dump(
+            CwbDumpRequest {
+                brightness: 269,
+                force: false,
+            },
+            ops.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+    let (_, h1) = engine
+        .request_cwb_dump(
+            CwbDumpRequest {
+                brightness: 269,
+                force: false,
+            },
+            ops.as_ref(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!((h0, h1), (17, 18));
+    assert_eq!(
+        engine.request_cwb_dump(
+            CwbDumpRequest {
+                brightness: 269,
+                force: false
+            },
+            ops.as_ref()
+        ),
+        Err(CwbAcquireError::NoIdleSlot)
+    );
+
+    // 2. Feed real top-strip CWB capture `46-roi-same.bin.gz` (1280x125x3) at w1=269 -> parses & releases slot 17.
+    let roi_gz = repo_root().join("docs/citsensor/evidencias-runtime/46-roi-same.bin.gz");
+    let frame_strip = Command::new("gzip")
+        .args(["-dc", roi_gz.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .stdout;
+    let rgb = engine
+        .on_cwb_buffer_done_frame(h0, 269, 1_000_000, &frame_strip, 1280, 125, 3)
+        .unwrap();
+    assert!(rgb.quadrants[0][0] > 35.0 && rgb.quadrants[0][0] < 36.0);
+
+    // 3. Sensor sample triggers White_test + calibrate + process + QSH set_lux!
+    let out = engine
+        .on_sensor_sample(&svc, 269, 1000, [14905.264, 1947.3684, 19.0, 1024.0], &mut qsh)
+        .unwrap()
+        .unwrap();
+    assert!(out.output_lux > 0.0 && out.output_lux.is_finite());
+    assert_eq!(qsh.lux_log.lock().unwrap().len(), 1);
+    assert_eq!(qsh.lux_log.lock().unwrap()[0], out.output_lux);
+
+    // 4. Screen OFF (1 -> 0) disables CWB trigger and clears in-flight state.
+    engine
+        .handle_display_info(&[-1, -1, -1, -1, 0, 0, -1, 0, 0, 0], ops.as_ref(), &mut qsh)
+        .unwrap();
+    assert!(!ops.cwb_trigger_enabled.load(Ordering::SeqCst));
+    assert_eq!(engine.cwb.in_flight_count(), 0);
+
+    // 5. Async `qsh_io` worker delivers commands without blocking caller.
+    let rec = RecordingQsh::default();
+    let lux_log = rec.lux_log.clone();
+    let bl_log = rec.backlight_log.clone();
+    {
+        let worker = QshWorkerHandle::spawn(rec);
+        assert!(worker.send_backlight_nonblocking(1));
+        assert!(worker.send_lux_nonblocking(42.5));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*bl_log.lock().unwrap(), vec![1]);
+    assert_eq!(*lux_log.lock().unwrap(), vec![42.5]);
+}

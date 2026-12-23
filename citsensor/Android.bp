@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+// Clean-room CitSensorService (Rust core + native QSH/QMI + minimal C++ Display/HIDL shim).
+// Zero dependency on libqsh, libsnsapi, libqmi_*, libprotobuf-cpp-lite, libjsoncpp,
+// libtinyxml2, libmisight, xiaomi.system.hypsys, or any compiled citsensor blob.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library_rlib {
+    name: "libcit_core",
+    crate_name: "cit_core",
+    srcs: ["crates/cit-core/src/lib.rs"],
+    edition: "2021",
+    vendor_available: true,
+    device_specific: true,
+    host_supported: true,
+}
+
+rust_library_rlib {
+    name: "libcit_qsh",
+    crate_name: "cit_qsh",
+    srcs: ["crates/cit-qsh/src/lib.rs"],
+    edition: "2021",
+    vendor_available: true,
+    device_specific: true,
+    host_supported: true,
+}
+
+// Thin C++ bridge strictly for closed Android/QTI Display, Gralloc, and HIDL Sensor ABIs.
+// Optional aidl_ndk_fallback.cpp is NOT compiled unless the target AOSP tree lacks
+// Rust AIDL backend support for inout float[]/char[] with @VintfStability.
+cc_library_static {
+    name: "libcit_bridge",
+    device_specific: true,
+    cpp_std: "c++20",
+    local_include_dirs: ["shim/include"],
+    srcs: [
+        "shim/display_cwb_bridge.cpp",
+        "shim/sensor_hidl_bridge.cpp",
+    ],
+    shared_libs: [
+        "android.frameworks.sensorservice@1.0",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.graphics.allocator-V2-ndk",
+        "android.hardware.graphics.common@1.2",
+        "android.hardware.graphics.mapper@4.0",
+        "android.hardware.sensors@2.0",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libdisplayconfig.qti",
+        "libhidlbase",
+        "liblog",
+        "libqdutils",
+        "libutils",
+        "vendor.qti.hardware.display.config-V7-ndk",
+        "vendor.qti.hardware.display.mapper@4.0",
+        "vendor.qti.hardware.display.mapperextensions@1.1",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+vintf_fragment {
+    name: "vendor.xiaomi.sensor.citsensorservice.aidl.xml",
+    src: "init/vendor.xiaomi.sensor.citsensorservice.aidl.xml",
+    device_specific: true,
+}
+
+rust_binary {
+    name: "vendor.xiaomi.sensor.citsensorservice.aidl",
+    crate_name: "cit_daemon",
+    srcs: ["crates/cit-daemon/src/main.rs"],
+    edition: "2021",
+    device_specific: true,
+    relative_install_path: "hw",
+    cfgs: ["android_soong"],
+    rustlibs: [
+        "libbinder_rs",
+        "libcit_core",
+        "libcit_qsh",
+        "vendor.xiaomi.sensor.citsensorservice-V1-rust",
+    ],
+    static_libs: [
+        "libcit_bridge",
+    ],
+    shared_libs: [
+        "android.frameworks.sensorservice@1.0",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.graphics.allocator-V2-ndk",
+        "android.hardware.graphics.common@1.2",
+        "android.hardware.graphics.mapper@4.0",
+        "android.hardware.sensors@2.0",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libdisplayconfig.qti",
+        "libhidlbase",
+        "liblog",
+        "libqdutils",
+        "libutils",
+        "vendor.qti.hardware.display.config-V7-ndk",
+        "vendor.qti.hardware.display.mapper@4.0",
+        "vendor.qti.hardware.display.mapperextensions@1.1",
+    ],
+    init_rc: ["init/vendor.xiaomi.sensor.citsensorservice.aidl.rc"],
+    vintf_fragment_modules: ["vendor.xiaomi.sensor.citsensorservice.aidl.xml"],
+    required: [
+        "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
+    ],
+}
+
+rust_test_host {
+    name: "cit_core_host_test",
+    crate_name: "cit_core_test",
+    srcs: ["crates/cit-core/src/lib.rs"],
+    edition: "2021",
+}
+
+rust_test_host {
+    name: "cit_qsh_host_test",
+    crate_name: "cit_qsh_test",
+    srcs: ["crates/cit-qsh/src/lib.rs"],
+    edition: "2021",
+}
+
+rust_test_host {
+    name: "cit_daemon_host_test",
+    crate_name: "cit_daemon_test",
+    srcs: ["crates/cit-daemon/src/main.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libcit_core",
+        "libcit_qsh",
+    ],
+}

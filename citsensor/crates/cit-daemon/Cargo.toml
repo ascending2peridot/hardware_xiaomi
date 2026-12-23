@@ -1,0 +1,12 @@
+[package]
+name = "cit-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cit-core = { path = "../cit-core" }
+cit-qsh = { path = "../cit-qsh" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(android_soong)'] }
