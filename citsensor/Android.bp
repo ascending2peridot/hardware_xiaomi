@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room CitSensorService (Rust core + native QSH/QMI + minimal C++ Display/HIDL shim).
+// Clean-room CitSensorService (Rust core + native QSH/QMI + minimal C++ Display/HIDL/AIDL-NDK shim).
 // Zero dependency on libqsh, libsnsapi, libqmi_*, libprotobuf-cpp-lite, libjsoncpp,
 // libtinyxml2, libmisight, xiaomi.system.hypsys, or any compiled citsensor blob.
 
@@ -27,15 +27,34 @@ rust_library_rlib {
     host_supported: true,
 }
 
-// Thin C++ bridge strictly for closed Android/QTI Display, Gralloc, and HIDL Sensor ABIs.
-// Optional aidl_ndk_fallback.cpp is NOT compiled unless the target AOSP tree lacks
-// Rust AIDL backend support for inout float[]/char[] with @VintfStability.
+rust_library_rlib {
+    name: "libcit_daemon",
+    crate_name: "cit_daemon",
+    srcs: ["crates/cit-daemon/src/lib.rs"],
+    edition: "2021",
+    vendor_available: true,
+    device_specific: true,
+    host_supported: true,
+    rustlibs: [
+        "libcit_core",
+        "libcit_qsh",
+    ],
+    target: {
+        android: {
+            cfgs: ["android_soong"],
+        },
+    },
+}
+
+// Thin C++ bridge strictly for Android/QTI DisplayConfig, Gralloc, HIDL SensorService,
+// and our clean-room NDK AIDL server (`vendor.xiaomi.sensor.citsensorservice-V1-ndk`).
 cc_library_static {
     name: "libcit_bridge",
     device_specific: true,
     cpp_std: "c++20",
     local_include_dirs: ["shim/include"],
     srcs: [
+        "shim/aidl_ndk_fallback.cpp",
         "shim/display_cwb_bridge.cpp",
         "shim/sensor_hidl_bridge.cpp",
     ],
@@ -45,23 +64,22 @@ cc_library_static {
         "android.hardware.graphics.allocator-V2-ndk",
         "android.hardware.graphics.common@1.2",
         "android.hardware.graphics.mapper@4.0",
-        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@1.0",
         "libbase",
         "libbinder_ndk",
         "libcutils",
-        "libdisplayconfig.qti",
         "libhidlbase",
         "liblog",
         "libqdutils",
         "libutils",
         "vendor.qti.hardware.display.config-V7-ndk",
-        "vendor.qti.hardware.display.mapper@4.0",
-        "vendor.qti.hardware.display.mapperextensions@1.1",
+        "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
     ],
     cflags: [
         "-Wall",
         "-Wextra",
         "-Werror",
+        "-DCIT_USE_NDK_AIDL_FALLBACK",
     ],
 }
 
@@ -73,17 +91,16 @@ vintf_fragment {
 
 rust_binary {
     name: "vendor.xiaomi.sensor.citsensorservice.aidl",
-    crate_name: "cit_daemon",
+    crate_name: "cit_daemon_bin",
     srcs: ["crates/cit-daemon/src/main.rs"],
     edition: "2021",
     device_specific: true,
     relative_install_path: "hw",
     cfgs: ["android_soong"],
     rustlibs: [
-        "libbinder_rs",
         "libcit_core",
         "libcit_qsh",
-        "vendor.xiaomi.sensor.citsensorservice-V1-rust",
+        "libcit_daemon",
     ],
     static_libs: [
         "libcit_bridge",
@@ -94,18 +111,16 @@ rust_binary {
         "android.hardware.graphics.allocator-V2-ndk",
         "android.hardware.graphics.common@1.2",
         "android.hardware.graphics.mapper@4.0",
-        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@1.0",
         "libbase",
         "libbinder_ndk",
         "libcutils",
-        "libdisplayconfig.qti",
         "libhidlbase",
         "liblog",
         "libqdutils",
         "libutils",
         "vendor.qti.hardware.display.config-V7-ndk",
-        "vendor.qti.hardware.display.mapper@4.0",
-        "vendor.qti.hardware.display.mapperextensions@1.1",
+        "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
     ],
     init_rc: ["init/vendor.xiaomi.sensor.citsensorservice.aidl.rc"],
     vintf_fragment_modules: ["vendor.xiaomi.sensor.citsensorservice.aidl.xml"],
@@ -131,7 +146,7 @@ rust_test_host {
 rust_test_host {
     name: "cit_daemon_host_test",
     crate_name: "cit_daemon_test",
-    srcs: ["crates/cit-daemon/src/main.rs"],
+    srcs: ["crates/cit-daemon/src/lib.rs"],
     edition: "2021",
     rustlibs: [
         "libcit_core",

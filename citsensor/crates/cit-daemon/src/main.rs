@@ -6,12 +6,19 @@
 use cit_core::config::{als_config_filename, parse_light_sensor_cali, parse_light_sensor_config, PanelId};
 use cit_core::model_loader::{load_rgb_geom_file, load_white_models_file};
 use cit_daemon::aidl_service::{CitServiceCore, RuntimeConfigSnapshot};
-use cit_daemon::ffi;
+use cit_daemon::ffi::{self, DaemonRuntime};
 use cit_daemon::ops::AndroidCitOps;
-use cit_daemon::workers::spawn_cwb_dump_worker;
+use cit_daemon::workers::{
+    spawn_cwb_dump_worker, spawn_display_info_worker, NoopQshDispatcher, PipelineEngine,
+    QshDispatcher, QshWorkerHandle,
+};
+use cit_qsh::proto::Suid;
+use cit_qsh::qrtr::QrtrSocket;
+use cit_qsh::transport::QshClient;
 use std::fs;
 use std::path::Path;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 const ODM_SENSOR_CONFIG_DIR: &str = "/odm/etc/sensors/config";
 const PERSIST_CALI_PATH: &str = "/mnt/vendor/persist/sensors/lightSensorCali.json";
@@ -57,6 +64,21 @@ fn load_runtime_assets(
     Ok((RuntimeConfigSnapshot { config, cali }, models, geom))
 }
 
+fn open_qsh_dispatcher() -> Arc<dyn QshDispatcher> {
+    match QrtrSocket::open() {
+        Ok(sock) => {
+            let client = QshClient::new(sock, Suid::PERIDOT_DEFAULT);
+            Arc::new(QshWorkerHandle::spawn(client))
+        }
+        Err(e) => {
+            eprintln!(
+                "[cit-daemon] warning: AF_QIPCRTR open failed ({e}); QSH OEM TX degraded to no-op"
+            );
+            Arc::new(NoopQshDispatcher)
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
@@ -69,7 +91,7 @@ fn main() {
     let cfg_dir = Path::new(ODM_SENSOR_CONFIG_DIR);
     let cali_path = Path::new(PERSIST_CALI_PATH);
 
-    let (snapshot, _models, _geom) = match load_runtime_assets(cfg_dir, cali_path, panel) {
+    let (snapshot, models, geom) = match load_runtime_assets(cfg_dir, cali_path, panel) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[cit-daemon] fatal initialization error: {e}");
@@ -77,29 +99,79 @@ fn main() {
         }
     };
 
+    if let Err(rc) = ffi::bridge_register_callbacks() {
+        eprintln!("[cit-daemon] warning: bridge_register_callbacks returned {rc}");
+    }
     if let Err(rc) = ffi::bridge_init() {
-        eprintln!("[cit-daemon] warning: display/HIDL bridge init returned {rc}");
+        eprintln!("[cit-daemon] warning: display/gralloc bridge init returned {rc}");
     }
 
+    let cwb_handles = ffi::bridge_get_cwb_handles();
     let (cwb_tx, cwb_rx) = mpsc::sync_channel(16);
-    let _cwb_worker = spawn_cwb_dump_worker(cwb_rx, ops.clone());
-    let service = Arc::new(CitServiceCore::new(ops, snapshot, cwb_tx));
+    let service = Arc::new(CitServiceCore::new(ops.clone(), snapshot, cwb_tx));
+
+    let engine = match PipelineEngine::new(
+        panel,
+        &service,
+        Arc::new(models),
+        &geom,
+        &cwb_handles,
+    ) {
+        Ok(e) => Arc::new(Mutex::new(e)),
+        Err(e) => {
+            eprintln!("[cit-daemon] fatal pipeline initialization error: {e}");
+            ffi::bridge_shutdown();
+            std::process::exit(1);
+        }
+    };
+
+    let qsh = open_qsh_dispatcher();
+    let runtime = Arc::new(DaemonRuntime {
+        service: service.clone(),
+        pipeline: engine.clone(),
+        ops: ops.clone(),
+        qsh: qsh.clone(),
+    });
+    ffi::install_runtime(runtime);
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let _cwb_worker = spawn_cwb_dump_worker(cwb_rx, engine.clone(), ops.clone());
+    let _display_worker = spawn_display_info_worker(
+        engine.clone(),
+        ops.clone(),
+        qsh.clone(),
+        stop_flag.clone(),
+    );
+
+    if let Err(rc) = ffi::hidl_sensors_start() {
+        eprintln!("[cit-daemon] warning: HIDL sensor bridge start returned {rc}");
+    }
 
     #[cfg(android_soong)]
     {
-        // On AOSP Soong builds, register `vendor.xiaomi.sensor.citsensorservice.ICitSensorService/default`
-        // with `binder::ProcessState::set_thread_pool_max_thread_count(5)` and join thread pool.
-        let _ = service;
-        eprintln!("[cit-daemon] Soong AIDL binder registration entrypoint ready");
+        if let Err(rc) = ffi::aidl_ndk_run() {
+            eprintln!(
+                "[cit-daemon] fatal: ICitSensorService/default registration failed ({rc})"
+            );
+            stop_flag.store(true, Ordering::Relaxed);
+            ffi::hidl_sensors_stop();
+            ffi::bridge_shutdown();
+            ffi::clear_runtime();
+            std::process::exit(1);
+        }
     }
 
     #[cfg(not(android_soong))]
     {
         eprintln!(
-            "[cit-daemon] host build ready; calibrated={}",
-            service.get_calibrated()
+            "[cit-daemon] host build ready; calibrated={}, cwb_handles={:?}",
+            service.get_calibrated(),
+            cwb_handles
         );
     }
 
+    stop_flag.store(true, Ordering::Relaxed);
+    ffi::hidl_sensors_stop();
     ffi::bridge_shutdown();
+    ffi::clear_runtime();
 }

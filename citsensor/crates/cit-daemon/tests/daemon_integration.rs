@@ -13,8 +13,16 @@ use cit_daemon::aidl_service::{
     CitServiceCore, CwbDumpRequest, RuntimeConfigSnapshot, ERR_INVAL, ERR_NOT_SUP, ERR_OK,
     LOCAL_CFG_CHANNEL_COEF, LOCAL_CFG_CHANNEL_SCALE,
 };
+use cit_daemon::ffi::{
+    cit_rs_calibrate, cit_rs_channel_calibrate, cit_rs_collect_data, cit_rs_enable_log,
+    cit_rs_get_calibrated, cit_rs_get_config, cit_rs_get_hall_event, cit_rs_get_reg_data,
+    cit_rs_get_sensor_sn, cit_rs_init_hall_socket, cit_rs_mis_check, cit_rs_on_cwb_done,
+    cit_rs_on_cwb_error, cit_rs_on_display_info, cit_rs_on_sensor_sample, cit_rs_selftest,
+    cit_rs_set_array_config, cit_rs_set_brightness, cit_rs_set_config, cit_rs_trigger_cwb_dump,
+    clear_runtime, install_runtime, DaemonRuntime,
+};
 use cit_daemon::ops::CitOps;
-use cit_daemon::workers::{PipelineEngine, QshWorkerHandle};
+use cit_daemon::workers::{spawn_cwb_dump_worker, PipelineEngine, QshWorkerHandle};
 use cit_qsh::proto::{OemConfigEvent, Suid, OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID};
 use cit_qsh::transport::{OemAck, QshTransport, TransportError};
 use std::fs;
@@ -349,4 +357,111 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
     }
     assert_eq!(*bl_log.lock().unwrap(), vec![1]);
     assert_eq!(*lux_log.lock().unwrap(), vec![42.5]);
+}
+
+#[test]
+fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
+    let ops = Arc::new(FakeCitOps::new(PathBuf::from("/dev/null")));
+    let (cwb_tx, cwb_rx) = mpsc::sync_channel(16);
+    let svc = Arc::new(CitServiceCore::new(ops.clone(), load_real_snapshot(), cwb_tx));
+
+    let models = Arc::new(
+        load_white_models_file(
+            &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_white_model.bin"),
+        )
+        .unwrap(),
+    );
+    let geom = load_rgb_geom_file(
+        &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_rgb_geom.bin"),
+    )
+    .unwrap();
+
+    let engine = Arc::new(Mutex::new(
+        PipelineEngine::new(PanelId::PanelB, &svc, models, &geom, &[17, 18]).unwrap(),
+    ));
+    let rec = RecordingQsh::default();
+    let lux_log = rec.lux_log.clone();
+    let bl_log = rec.backlight_log.clone();
+    let qsh = Arc::new(QshWorkerHandle::spawn(rec));
+
+    install_runtime(Arc::new(DaemonRuntime {
+        service: svc.clone(),
+        pipeline: engine.clone(),
+        ops: ops.clone(),
+        qsh: qsh.clone(),
+    }));
+    let cwb_worker = spawn_cwb_dump_worker(cwb_rx, engine.clone(), ops.clone());
+
+    // 1. Exercise all 16 `cit_rs_*` C ABI exports called by `shim/aidl_ndk_fallback.cpp`.
+    assert_eq!(cit_rs_init_hall_socket(false), ERR_OK);
+    assert_eq!(cit_rs_get_hall_event(), -1);
+    assert_eq!(cit_rs_calibrate(5, 1), ERR_NOT_SUP);
+    assert_eq!(cit_rs_channel_calibrate(5, 0, 1.0), ERR_NOT_SUP);
+    let mut cfg_buf = [0.0f32; 4];
+    assert_eq!(
+        unsafe { cit_rs_get_config(5, cfg_buf.as_mut_ptr(), cfg_buf.len(), LOCAL_CFG_CHANNEL_COEF, 4) },
+        ERR_OK
+    );
+    assert_eq!(cfg_buf[0], 1.297f32);
+    assert_eq!(cit_rs_set_config(5, LOCAL_CFG_CHANNEL_SCALE, 1.05), ERR_OK);
+    assert_eq!(cit_rs_selftest(5, 1), ERR_NOT_SUP);
+    assert_eq!(cit_rs_collect_data(5), ERR_NOT_SUP);
+    cit_rs_enable_log(true);
+    let mut cal_buf = [0u8; 32];
+    let cal_n = unsafe { cit_rs_get_calibrated(cal_buf.as_mut_ptr(), cal_buf.len()) };
+    assert_eq!(&cal_buf[..cal_n as usize], b"0");
+    assert_eq!(cit_rs_set_brightness(-5), ERR_INVAL); // F3 guard via C ABI
+    assert_eq!(cit_rs_set_brightness(269), ERR_OK);
+    let mut arr_buf = [1.0f32; 4];
+    assert_eq!(
+        unsafe { cit_rs_set_array_config(5, arr_buf.as_mut_ptr(), arr_buf.len(), 4) },
+        ERR_NOT_SUP
+    );
+    let mut sn_buf = [0u16; 8];
+    assert_eq!(unsafe { cit_rs_get_sensor_sn(5, sn_buf.as_mut_ptr(), sn_buf.len()) }, ERR_NOT_SUP);
+    assert_eq!(cit_rs_get_reg_data(5), ERR_NOT_SUP);
+    cit_rs_mis_check();
+
+    // 2. Drive display ON -> brightness -> AIDL triggerCwbDump -> unified cwb_dump worker -> CWB done -> sensor sample -> QSH lux!
+    let info_on = [-1, -1, -1, -1, 0, 1, -1, 0, 0, 0];
+    let info_br = [-1, -1, 269, -1, 0, -1, -1, 0, 0, 0];
+    unsafe {
+        cit_rs_on_display_info(info_on.as_ptr(), 100, std::ptr::null_mut());
+        cit_rs_on_display_info(info_br.as_ptr(), 200, std::ptr::null_mut());
+    }
+    // 1st trigger dropped post-screen-on; 2nd submits handle 17 via unified `cwb_dump` worker!
+    assert_eq!(cit_rs_trigger_cwb_dump(0, 269, false), ERR_OK);
+    assert_eq!(cit_rs_trigger_cwb_dump(0, 269, false), ERR_OK);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(*ops.submitted_handles.lock().unwrap(), vec![17]);
+
+    let roi_gz = repo_root().join("docs/citsensor/evidencias-runtime/46-roi-same.bin.gz");
+    let frame_strip = Command::new("gzip")
+        .args(["-dc", roi_gz.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .stdout;
+    unsafe {
+        cit_rs_on_cwb_done(
+            17,
+            frame_strip.as_ptr(),
+            1280,
+            125,
+            1280,
+            1_000_000,
+            std::ptr::null_mut(),
+        );
+        cit_rs_on_sensor_sample(14905.264, 1947.3684, 19.0, 1024.0, 2_000_000, std::ptr::null_mut());
+        // Also exercise error callback path cleanly.
+        cit_rs_on_cwb_error(18, -5, std::ptr::null_mut());
+    }
+    thread::sleep(Duration::from_millis(30));
+
+    assert_eq!(*bl_log.lock().unwrap(), vec![1]);
+    assert_eq!(lux_log.lock().unwrap().len(), 1);
+    assert!(lux_log.lock().unwrap()[0] > 0.0 && lux_log.lock().unwrap()[0].is_finite());
+
+    clear_runtime();
+    drop(svc);
+    let _ = cwb_worker.join();
 }

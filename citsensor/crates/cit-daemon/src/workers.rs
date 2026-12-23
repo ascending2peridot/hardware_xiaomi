@@ -13,9 +13,11 @@ use cit_core::display_state::{DisplayAction, DisplayStateMachine};
 use cit_core::model_loader::{RgbGeomTables, WhiteModels};
 use cit_core::rgb_parse::{RgbParseResult, RgbParser};
 use cit_qsh::transport::{QshTransport, TransportError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub const SCHED_FIFO: i32 = 1;
 pub const CWB_DUMP_FIFO_PRIO: i32 = 2;
@@ -108,6 +110,37 @@ impl Drop for QshWorkerHandle {
     }
 }
 
+/// Non-blocking QSH command dispatcher used by the live daemon pipeline so ADSP/QRTR
+/// I/O and SSR relookup never stall `cwb_dump`, sensor callbacks, or binder threads.
+pub trait QshDispatcher: Send + Sync {
+    fn dispatch_lux(&self, lux: f32);
+    fn dispatch_backlight(&self, state: u32);
+}
+
+impl QshDispatcher for QshWorkerHandle {
+    fn dispatch_lux(&self, lux: f32) {
+        if !self.send_lux_nonblocking(lux) {
+            eprintln!("[cit-daemon][qsh_io] warning: command queue full, dropped set_lux({lux})");
+        }
+    }
+
+    fn dispatch_backlight(&self, state: u32) {
+        if !self.send_backlight_nonblocking(state) {
+            eprintln!(
+                "[cit-daemon][qsh_io] warning: command queue full, dropped set_backlight({state})"
+            );
+        }
+    }
+}
+
+/// Degraded fallback dispatcher used only on host builds without `AF_QIPCRTR` kernel support.
+pub struct NoopQshDispatcher;
+
+impl QshDispatcher for NoopQshDispatcher {
+    fn dispatch_lux(&self, _lux: f32) {}
+    fn dispatch_backlight(&self, _state: u32) {}
+}
+
 /// Synchronous, host-testable pipeline coordinator combining display state,
 /// Q-04 CWB double-buffer tracker, `RgbParser`, `AlsProcessorState`, and `QshTransport`.
 pub struct PipelineEngine {
@@ -118,6 +151,7 @@ pub struct PipelineEngine {
     pub cwb: CwbTracker,
     pub als: AlsProcessorState,
     pub last_rgb: Option<RgbParseResult>,
+    pub last_cwb_brightness: i32,
 }
 
 impl PipelineEngine {
@@ -142,10 +176,31 @@ impl PipelineEngine {
             cwb: CwbTracker::new(cwb_handles),
             als: AlsProcessorState::default(),
             last_rgb: None,
+            last_cwb_brightness: 0,
         })
     }
 
-    /// Processes a display event, executes side effects via `CitOps` + `QshTransport`.
+    fn apply_local_display_action(&mut self, act: DisplayAction, ops: &dyn CitOps) {
+        match act {
+            DisplayAction::SetTriggerCwb(enabled) => {
+                ops.set_cwb_trigger_enabled(enabled);
+                if !enabled {
+                    self.cwb.set_display_power(false);
+                }
+            }
+            DisplayAction::ClearCwbAndDropPostScreenOn { .. } => {
+                self.last_rgb = None;
+                self.cwb.set_display_power(true);
+                ops.set_cwb_trigger_enabled(true);
+            }
+            DisplayAction::SendBacklightOem { .. } => {}
+            DisplayAction::ResetSubClassFilters => {
+                self.als.reset_subclass_filters();
+            }
+        }
+    }
+
+    /// Processes a display event synchronously, executing side effects via `CitOps` + `QshTransport`.
     pub fn handle_display_info(
         &mut self,
         info: &[i32; 10],
@@ -155,44 +210,90 @@ impl PipelineEngine {
         let now_ns = ops.monotonic_time_ns();
         let actions = self.display.on_display_info(info, now_ns);
         for act in &actions {
-            match *act {
-                DisplayAction::SetTriggerCwb(enabled) => {
-                    ops.set_cwb_trigger_enabled(enabled);
-                    if !enabled {
-                        self.cwb.set_display_power(false);
-                    }
-                }
-                DisplayAction::ClearCwbAndDropPostScreenOn { .. } => {
-                    self.last_rgb = None;
-                    self.cwb.set_display_power(true);
-                }
-                DisplayAction::SendBacklightOem { power_state, .. } => {
-                    let _ = qsh.set_backlight(power_state.max(0) as u32)?;
-                }
-                DisplayAction::ResetSubClassFilters => {
-                    self.als.reset_subclass_filters();
-                }
+            if let DisplayAction::SendBacklightOem { power_state, .. } = *act {
+                let _ = qsh.set_backlight(power_state.max(0) as u32)?;
+            } else {
+                self.apply_local_display_action(act.clone(), ops);
             }
         }
         Ok(actions)
     }
 
-    /// Requests a CWB dump respecting Q-04 in-flight ownership and post-`screen_on` drop.
-    pub fn request_cwb_dump(
+    /// Processes a display event non-blockingly, dispatching QSH backlight updates to `qsh_io`.
+    pub fn handle_display_info_async(
         &mut self,
-        _req: CwbDumpRequest,
+        info: &[i32; 10],
+        now_ns: u64,
+        ops: &dyn CitOps,
+        qsh: &dyn QshDispatcher,
+    ) -> Vec<DisplayAction> {
+        let ts = if now_ns == 0 {
+            ops.monotonic_time_ns()
+        } else {
+            now_ns
+        };
+        let actions = self.display.on_display_info(info, ts);
+        for act in &actions {
+            if let DisplayAction::SendBacklightOem { power_state, .. } = *act {
+                qsh.dispatch_backlight(power_state.max(0) as u32);
+            } else {
+                self.apply_local_display_action(act.clone(), ops);
+            }
+        }
+        actions
+    }
+
+    /// Acquires a CWB buffer slot respecting Q-04 in-flight ownership and post-`screen_on` drop,
+    /// without performing the binder `submit_cwb_buffer` IPC while holding the pipeline mutex.
+    pub fn acquire_cwb_slot(
+        &mut self,
+        req: CwbDumpRequest,
         ops: &dyn CitOps,
     ) -> Result<Option<(usize, u64)>, CwbAcquireError> {
         if self.display.should_drop_cwb_frame() {
             return Ok(None);
         }
+        if req.brightness > 0 {
+            self.last_cwb_brightness = req.brightness;
+        }
         let now_ns = ops.monotonic_time_ns();
-        let (slot, handle_id) = self.cwb.acquire_for_submit(now_ns)?;
+        let pair = self.cwb.acquire_for_submit(now_ns)?;
+        Ok(Some(pair))
+    }
+
+    /// Records a CWB submission or writeback error, releasing the handle and arming backoff.
+    pub fn on_cwb_error(&mut self, handle_id: Option<u64>, now_ns: u64) {
+        self.cwb.on_cwb_error(handle_id, now_ns);
+    }
+
+    /// Requests a CWB dump respecting Q-04 in-flight ownership and post-`screen_on` drop.
+    pub fn request_cwb_dump(
+        &mut self,
+        req: CwbDumpRequest,
+        ops: &dyn CitOps,
+    ) -> Result<Option<(usize, u64)>, CwbAcquireError> {
+        let Some((slot, handle_id)) = self.acquire_cwb_slot(req, ops)? else {
+            return Ok(None);
+        };
         if ops.submit_cwb_buffer(handle_id).is_err() {
+            let now_ns = ops.monotonic_time_ns();
             self.cwb.on_cwb_error(Some(handle_id), now_ns);
             return Err(CwbAcquireError::BackoffActive);
         }
         Ok(Some((slot, handle_id)))
+    }
+
+    /// Returns the best available brightness value for RGB parsing and ALS inference.
+    pub fn effective_brightness(&self, ops: &dyn CitOps) -> i32 {
+        if self.display.current_br > 0 {
+            self.display.current_br
+        } else if self.last_cwb_brightness > 0 {
+            self.last_cwb_brightness
+        } else if self.display.last_info0 > 0 {
+            self.display.last_info0
+        } else {
+            ops.read_backlight().unwrap_or(0)
+        }
     }
 
     /// Handles `NotifyCWBBufferDone` on a full-width frame (or top strip of width `width` >= `x0+roi_w`):
@@ -247,22 +348,16 @@ impl PipelineEngine {
         Ok(res)
     }
 
-    /// Executes ALS calculation on incoming raw sensor event and forwards final lux via `QshTransport`.
-    pub fn on_sensor_sample(
+    fn compute_als_output(
         &mut self,
         service: &CitServiceCore,
         br51: i32,
         br_clone: i32,
         raw_sensor_f32: [f32; 4],
-        qsh: &mut dyn QshTransport,
-    ) -> Result<Option<ProcessOutput>, TransportError> {
-        let Some(rgb) = &self.last_rgb else {
-            return Ok(None);
-        };
+    ) -> Option<ProcessOutput> {
+        let rgb = self.last_rgb.as_ref()?;
         let snap = service.snapshot();
-        let Some(cali) = &snap.cali else {
-            return Ok(None);
-        };
+        let cali = snap.cali.as_ref()?;
         let input = build_input_data(
             br51,
             self.display.flatmode,
@@ -287,30 +382,117 @@ impl PipelineEngine {
             &input.model_input,
             cwb_rgb,
         );
-        let _ = qsh.set_lux(out.output_lux)?;
         self.als.last_reported_lux = out.output_lux;
+        Some(out)
+    }
+
+    /// Executes ALS calculation synchronously and forwards final lux via `QshTransport`.
+    pub fn on_sensor_sample(
+        &mut self,
+        service: &CitServiceCore,
+        br51: i32,
+        br_clone: i32,
+        raw_sensor_f32: [f32; 4],
+        qsh: &mut dyn QshTransport,
+    ) -> Result<Option<ProcessOutput>, TransportError> {
+        let Some(out) = self.compute_als_output(service, br51, br_clone, raw_sensor_f32) else {
+            return Ok(None);
+        };
+        let _ = qsh.set_lux(out.output_lux)?;
         Ok(Some(out))
+    }
+
+    /// Executes ALS calculation and forwards final lux non-blockingly via `QshDispatcher`.
+    pub fn on_sensor_sample_async(
+        &mut self,
+        service: &CitServiceCore,
+        br51: i32,
+        br_clone: i32,
+        raw_sensor_f32: [f32; 4],
+        qsh: &dyn QshDispatcher,
+    ) -> Option<ProcessOutput> {
+        let out = self.compute_als_output(service, br51, br_clone, raw_sensor_f32)?;
+        qsh.dispatch_lux(out.output_lux);
+        Some(out)
     }
 }
 
-/// Spawns the `cwb_dump` worker thread (`SCHED_FIFO` prio 2).
+/// Spawns the `cwb_dump` worker thread (`SCHED_FIFO` prio 2) sharing the unified `PipelineEngine`
+/// (`CwbTracker` + `DisplayStateMachine`). Releases the mutex before calling `submit_cwb_buffer`
+/// so synchronous `NotifyCWBBufferDone` callbacks cannot deadlock.
 pub fn spawn_cwb_dump_worker(
     rx: Receiver<CwbDumpRequest>,
+    pipeline: Arc<Mutex<PipelineEngine>>,
     ops: Arc<dyn CitOps>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("cwb_dump".into())
         .spawn(move || {
             let _ = apply_cwb_rt_priority();
-            let mut tracker = CwbTracker::new(&[17, 18]);
-            while let Ok(_req) = rx.recv() {
-                let now_ns = ops.monotonic_time_ns();
-                if let Ok((_slot, hid)) = tracker.acquire_for_submit(now_ns) {
-                    if ops.submit_cwb_buffer(hid).is_err() {
-                        tracker.on_cwb_error(Some(hid), now_ns);
+            while let Ok(req) = rx.recv() {
+                let acquired = {
+                    let mut eng = pipeline.lock().unwrap();
+                    eng.acquire_cwb_slot(req, ops.as_ref())
+                };
+                if let Ok(Some((_slot, hid))) = acquired {
+                    if let Err(err) = ops.submit_cwb_buffer(hid) {
+                        eprintln!(
+                            "[cit-daemon][cwb_dump] submit_cwb_buffer(handle={hid}) failed: {err}"
+                        );
+                        let now_ns = ops.monotonic_time_ns();
+                        let mut eng = pipeline.lock().unwrap();
+                        eng.on_cwb_error(Some(hid), now_ns);
                     }
                 }
             }
         })
         .expect("spawn cwb_dump thread")
+}
+
+/// Spawns the `DisplayInfo` background sysfs monitor thread (`nice 10`) mirroring stock `sub_ac89c`:
+/// observes panel backlight and `flatmode_check` transitions and feeds them into `PipelineEngine`.
+pub fn spawn_display_info_worker(
+    pipeline: Arc<Mutex<PipelineEngine>>,
+    ops: Arc<dyn CitOps>,
+    qsh: Arc<dyn QshDispatcher>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("DisplayInfo".into())
+        .spawn(move || {
+            let _ = apply_worker_nice();
+            let mut last_br: Option<i32> = None;
+            let mut last_power: Option<i32> = None;
+            let mut last_flat: Option<i32> = None;
+
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(br) = ops.read_backlight() {
+                    let power = if br > 0 { 1 } else { 0 };
+                    let now_ns = ops.monotonic_time_ns();
+                    if last_power != Some(power) {
+                        let info = [-1, -1, -1, -1, 0, power, -1, 0, 0, 0];
+                        let mut eng = pipeline.lock().unwrap();
+                        eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
+                        last_power = Some(power);
+                    }
+                    if last_br != Some(br) {
+                        let info = [-1, -1, br, -1, 0, -1, -1, 0, 0, 0];
+                        let mut eng = pipeline.lock().unwrap();
+                        eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
+                        last_br = Some(br);
+                    }
+                }
+                if let Some(flat) = ops.read_flatmode() {
+                    if last_flat != Some(flat) {
+                        let now_ns = ops.monotonic_time_ns();
+                        let info = [-1, -1, -1, -1, 0, -1, flat, 0, 0, 0];
+                        let mut eng = pipeline.lock().unwrap();
+                        eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
+                        last_flat = Some(flat);
+                    }
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        })
+        .expect("spawn DisplayInfo thread")
 }

@@ -7,7 +7,21 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const DEFAULT_BACKLIGHT_DIR: &str = "/sys/class/backlight/panel0-backlight";
+pub const DEFAULT_MI_DISPLAY_DIR: &str = "/sys/class/mi_display/disp-DSI-0";
 pub const DEFAULT_HALL_INPUT_PATH: &str = "/dev/input/event0";
+
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_BOOTTIME: i32 = 7;
+
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+}
 
 pub trait CitOps: Send + Sync {
     fn submit_cwb_buffer(&self, handle_id: u64) -> Result<(), i32>;
@@ -17,11 +31,22 @@ pub trait CitOps: Send + Sync {
     fn read_panel_id(&self) -> PanelId;
     fn hall_device_path(&self) -> PathBuf;
     fn monotonic_time_ns(&self) -> u64;
+
+    /// Reads current panel backlight brightness from sysfs (optional; used by `DisplayInfo` monitor).
+    fn read_backlight(&self) -> Option<i32> {
+        None
+    }
+
+    /// Reads current `flatmode_check` status from sysfs (optional; used by `DisplayInfo` monitor).
+    fn read_flatmode(&self) -> Option<i32> {
+        None
+    }
 }
 
 /// Real Linux/Android sysfs + C++ bridge implementation of `CitOps`.
 pub struct AndroidCitOps {
     pub backlight_dir: PathBuf,
+    pub mi_display_dir: PathBuf,
     pub hall_path: PathBuf,
     pub panel_id: PanelId,
 }
@@ -30,6 +55,7 @@ impl Default for AndroidCitOps {
     fn default() -> Self {
         Self {
             backlight_dir: PathBuf::from(DEFAULT_BACKLIGHT_DIR),
+            mi_display_dir: PathBuf::from(DEFAULT_MI_DISPLAY_DIR),
             hall_path: PathBuf::from(DEFAULT_HALL_INPUT_PATH),
             panel_id: PanelId::PanelB,
         }
@@ -65,10 +91,32 @@ impl CitOps for AndroidCitOps {
     }
 
     fn monotonic_time_ns(&self) -> u64 {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
+        let mut ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) };
+        let rc = if rc == 0 {
+            0
+        } else {
+            unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) }
+        };
+        if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+            (ts.tv_sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(ts.tv_nsec as u64)
+        } else {
+            0
+        }
+    }
+
+    fn read_backlight(&self) -> Option<i32> {
+        let p = self.backlight_dir.join("brightness");
+        fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
+    }
+
+    fn read_flatmode(&self) -> Option<i32> {
+        let p = self.mi_display_dir.join("flatmode_check");
+        fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
     }
 }

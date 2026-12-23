@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Minimal C ABI bridge strictly for Android/QTI DisplayConfig, Gralloc, and HIDL SensorService.
+// Minimal C ABI bridge strictly for Android/QTI DisplayConfig, Gralloc, HIDL SensorService,
+// and our clean-room NDK AIDL server (`vendor.xiaomi.sensor.citsensorservice-V1-ndk`).
 // Zero business logic, zero libqsh/libsnsapi/libmisight/hypsys dependencies.
 
 #pragma once
@@ -12,6 +13,7 @@
 extern "C" {
 #endif
 
+// `stride` is pixel stride (>= width, matching Android gralloc RGB_888 stride in pixels).
 typedef void (*cit_cwb_done_cb)(uint64_t handle_id,
                                 const uint8_t* rgb_data,
                                 uint32_t width,
@@ -41,9 +43,22 @@ struct cit_bridge_callbacks {
 
 int32_t cit_bridge_register_callbacks(const struct cit_bridge_callbacks* cbs);
 int32_t cit_bridge_init(void);
+size_t cit_bridge_get_cwb_handles(uint64_t* out_handles, size_t cap);
 int32_t cit_bridge_submit_cwb(uint64_t handle_id);
 void cit_bridge_set_cwb_trigger(bool enabled);
 void cit_bridge_shutdown(void);
+
+// Internal helper shared with `sensor_hidl_bridge.cpp`.
+void cit_bridge_invoke_sensor_sample(float ch0,
+                                     float ch1,
+                                     float ch2,
+                                     float ch3,
+                                     uint64_t timestamp_ns);
+
+int32_t cit_hidl_sensors_start(void);
+void cit_hidl_sensors_stop(void);
+
+int32_t cit_aidl_ndk_fallback_run(void);
 
 #ifdef __cplusplus
 }

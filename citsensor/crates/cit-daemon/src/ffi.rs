@@ -1,14 +1,112 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Encapsulated FFI boundary to `libcit_bridge.a` (DisplayConfig/Gralloc/HIDL).
-//! On host builds (`not(android_soong)`), provides safe no-op stubs so `cargo test`
-//! runs cleanly without Android QTI libraries.
+//! Encapsulated FFI boundary between Rust (`CitServiceCore` + `PipelineEngine`) and
+//! `libcit_bridge.a` (clean-room NDK AIDL server, QTI DisplayConfig/Gralloc, HIDL SensorService).
+//!
+//! Exports all 16 `cit_rs_*` C ABI functions invoked by `shim/aidl_ndk_fallback.cpp` and the
+//! 4 `cit_bridge_callbacks` C callbacks invoked by `display_cwb_bridge.cpp` and
+//! `sensor_hidl_bridge.cpp`. On host builds (`not(android_soong)`), outbound bridge calls are
+//! safe no-ops so `cargo test` exercises the entire C ABI dispatch without Android libraries.
+
+use crate::aidl_service::{CitServiceCore, ERR_INVAL};
+use crate::ops::CitOps;
+use crate::workers::{PipelineEngine, QshDispatcher};
+use std::ffi::c_void;
+use std::ptr;
+use std::slice;
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Shared runtime state backing both the 16 AIDL `cit_rs_*` exports and the C++ bridge callbacks.
+pub struct DaemonRuntime {
+    pub service: Arc<CitServiceCore>,
+    pub pipeline: Arc<Mutex<PipelineEngine>>,
+    pub ops: Arc<dyn CitOps>,
+    pub qsh: Arc<dyn QshDispatcher>,
+}
+
+static RUNTIME: RwLock<Option<Arc<DaemonRuntime>>> = RwLock::new(None);
+
+pub fn install_runtime(rt: Arc<DaemonRuntime>) {
+    *RUNTIME.write().unwrap() = Some(rt);
+}
+
+pub fn clear_runtime() {
+    *RUNTIME.write().unwrap() = None;
+}
+
+fn current_runtime() -> Option<Arc<DaemonRuntime>> {
+    RUNTIME.read().unwrap().clone()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CitBridgeCallbacks {
+    pub on_cwb_done: Option<
+        unsafe extern "C" fn(
+            handle_id: u64,
+            rgb_data: *const u8,
+            width: u32,
+            height: u32,
+            stride: u32,
+            timestamp_ns: u64,
+            user_data: *mut c_void,
+        ),
+    >,
+    pub on_cwb_error: Option<unsafe extern "C" fn(handle_id: u64, err_code: i32, user_data: *mut c_void)>,
+    pub on_display_info:
+        Option<unsafe extern "C" fn(info: *const i32, now_ns: u64, user_data: *mut c_void)>,
+    pub on_sensor_sample: Option<
+        unsafe extern "C" fn(
+            ch0: f32,
+            ch1: f32,
+            ch2: f32,
+            ch3: f32,
+            timestamp_ns: u64,
+            user_data: *mut c_void,
+        ),
+    >,
+    pub user_data: *mut c_void,
+}
 
 #[cfg(android_soong)]
 extern "C" {
+    fn cit_bridge_register_callbacks(cbs: *const CitBridgeCallbacks) -> i32;
     fn cit_bridge_init() -> i32;
+    fn cit_bridge_get_cwb_handles(out_handles: *mut u64, cap: usize) -> usize;
     fn cit_bridge_submit_cwb(handle_id: u64) -> i32;
     fn cit_bridge_set_cwb_trigger(enabled: bool);
     fn cit_bridge_shutdown();
+    fn cit_hidl_sensors_start() -> i32;
+    fn cit_hidl_sensors_stop();
+    fn cit_aidl_ndk_fallback_run() -> i32;
+}
+
+/// Builds the callback table forwarding C++ Display/CWB/HIDL events directly into `DaemonRuntime`.
+pub fn bridge_callback_table() -> CitBridgeCallbacks {
+    CitBridgeCallbacks {
+        on_cwb_done: Some(cit_rs_on_cwb_done),
+        on_cwb_error: Some(cit_rs_on_cwb_error),
+        on_display_info: Some(cit_rs_on_display_info),
+        on_sensor_sample: Some(cit_rs_on_sensor_sample),
+        user_data: ptr::null_mut(),
+    }
+}
+
+pub fn bridge_register_callbacks() -> Result<(), i32> {
+    #[cfg(android_soong)]
+    {
+        let cbs = bridge_callback_table();
+        let rc = unsafe { cit_bridge_register_callbacks(&cbs) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+    #[cfg(not(android_soong))]
+    {
+        let _ = bridge_callback_table();
+        Ok(())
+    }
 }
 
 pub fn bridge_init() -> Result<(), i32> {
@@ -25,6 +123,23 @@ pub fn bridge_init() -> Result<(), i32> {
     {
         Ok(())
     }
+}
+
+pub fn bridge_get_cwb_handles() -> Vec<u64> {
+    #[cfg(android_soong)]
+    {
+        let mut buf = [0u64; 4];
+        let n = unsafe { cit_bridge_get_cwb_handles(buf.as_mut_ptr(), buf.len()) };
+        let valid: Vec<u64> = buf[..n.min(buf.len())]
+            .iter()
+            .copied()
+            .filter(|&h| h != 0)
+            .collect();
+        if !valid.is_empty() {
+            return valid;
+        }
+    }
+    vec![17, 18]
 }
 
 pub fn bridge_submit_cwb(handle_id: u64) -> Result<(), i32> {
@@ -59,5 +174,291 @@ pub fn bridge_shutdown() {
     #[cfg(android_soong)]
     unsafe {
         cit_bridge_shutdown();
+    }
+}
+
+pub fn hidl_sensors_start() -> Result<(), i32> {
+    #[cfg(android_soong)]
+    {
+        let rc = unsafe { cit_hidl_sensors_start() };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+    #[cfg(not(android_soong))]
+    {
+        Ok(())
+    }
+}
+
+pub fn hidl_sensors_stop() {
+    #[cfg(android_soong)]
+    unsafe {
+        cit_hidl_sensors_stop();
+    }
+}
+
+/// Registers `vendor.xiaomi.sensor.citsensorservice.ICitSensorService/default` using our
+/// clean-room `-V1-ndk` stub and joins the 5-thread Binder pool (blocks on Android).
+pub fn aidl_ndk_run() -> Result<(), i32> {
+    #[cfg(android_soong)]
+    {
+        let rc = unsafe { cit_aidl_ndk_fallback_run() };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+    #[cfg(not(android_soong))]
+    {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound C callbacks invoked by `display_cwb_bridge.cpp` & `sensor_hidl_bridge.cpp`
+// ---------------------------------------------------------------------------
+
+/// `stride` is pixel stride (`>= width`, standard Android gralloc RGB_888 stride in pixels).
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_on_cwb_done(
+    handle_id: u64,
+    rgb_data: *const u8,
+    width: u32,
+    height: u32,
+    stride: u32,
+    timestamp_ns: u64,
+    _user_data: *mut c_void,
+) {
+    let Some(rt) = current_runtime() else {
+        return;
+    };
+    let row_pixels = (stride.max(width)) as usize;
+    let h = height as usize;
+    let total_bytes = match row_pixels.checked_mul(h).and_then(|px| px.checked_mul(3)) {
+        Some(n) if n > 0 && !rgb_data.is_null() => n,
+        _ => {
+            let now_ns = rt.ops.monotonic_time_ns();
+            rt.pipeline.lock().unwrap().on_cwb_error(Some(handle_id), now_ns);
+            return;
+        }
+    };
+    let frame_rgb = slice::from_raw_parts(rgb_data, total_bytes);
+    let mut eng = rt.pipeline.lock().unwrap();
+    let brightness = eng.effective_brightness(rt.ops.as_ref());
+    if let Err(e) = eng.on_cwb_buffer_done_frame(
+        handle_id,
+        brightness,
+        timestamp_ns,
+        frame_rgb,
+        row_pixels,
+        h,
+        3,
+    ) {
+        eprintln!("[cit-daemon] on_cwb_done(handle={handle_id}) parse error: {e}");
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_on_cwb_error(
+    handle_id: u64,
+    err_code: i32,
+    _user_data: *mut c_void,
+) {
+    let Some(rt) = current_runtime() else {
+        return;
+    };
+    eprintln!("[cit-daemon] on_cwb_error(handle={handle_id}, err={err_code})");
+    let now_ns = rt.ops.monotonic_time_ns();
+    let hid = if handle_id == 0 { None } else { Some(handle_id) };
+    rt.pipeline.lock().unwrap().on_cwb_error(hid, now_ns);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_on_display_info(
+    info: *const i32,
+    now_ns: u64,
+    _user_data: *mut c_void,
+) {
+    if info.is_null() {
+        return;
+    }
+    let Some(rt) = current_runtime() else {
+        return;
+    };
+    let mut arr = [0i32; 10];
+    arr.copy_from_slice(slice::from_raw_parts(info, 10));
+    let mut eng = rt.pipeline.lock().unwrap();
+    eng.handle_display_info_async(&arr, now_ns, rt.ops.as_ref(), rt.qsh.as_ref());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_on_sensor_sample(
+    ch0: f32,
+    ch1: f32,
+    ch2: f32,
+    ch3: f32,
+    _timestamp_ns: u64,
+    _user_data: *mut c_void,
+) {
+    let Some(rt) = current_runtime() else {
+        return;
+    };
+    let mut eng = rt.pipeline.lock().unwrap();
+    let br = eng.effective_brightness(rt.ops.as_ref());
+    let _ = eng.on_sensor_sample_async(
+        &rt.service,
+        br,
+        br,
+        [ch0, ch1, ch2, ch3],
+        rt.qsh.as_ref(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16 C ABI AIDL dispatchers called by `shim/aidl_ndk_fallback.cpp` (`BnCitSensorService`)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn cit_rs_init_hall_socket(enable: bool) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.init_hall_socket(enable))
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_get_hall_event() -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.get_hall_event())
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_calibrate(sensor_type: i32, mode: i32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.calibrate(sensor_type, mode))
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_channel_calibrate(sensor_type: i32, channel: i32, value: f32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.channel_calibrate(sensor_type, channel, value))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_get_config(
+    sensor_type: i32,
+    data: *mut f32,
+    len: usize,
+    p1: i32,
+    p2: i32,
+) -> i32 {
+    let Some(rt) = current_runtime() else {
+        return -1;
+    };
+    let slice_mut = if len == 0 {
+        &mut []
+    } else if data.is_null() {
+        return ERR_INVAL;
+    } else {
+        slice::from_raw_parts_mut(data, len)
+    };
+    rt.service.get_config(sensor_type, slice_mut, p1, p2)
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_set_config(sensor_type: i32, param: i32, value: f32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.set_config(sensor_type, param, value))
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_selftest(sensor_type: i32, mode: i32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.selftest(sensor_type, mode))
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_collect_data(sensor_type: i32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.collect_data(sensor_type))
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_trigger_cwb_dump(sensor_type: i32, brightness: i32, force: bool) -> i32 {
+    current_runtime().map_or(-1, |rt| {
+        rt.service.trigger_cwb_dump(sensor_type, brightness, force)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_enable_log(enable: bool) {
+    if let Some(rt) = current_runtime() {
+        rt.service.enable_log(enable);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_get_calibrated(buf: *mut u8, cap: usize) -> i32 {
+    if buf.is_null() || cap == 0 {
+        return ERR_INVAL;
+    }
+    let Some(rt) = current_runtime() else {
+        return -1;
+    };
+    let s = rt.service.get_calibrated();
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(cap);
+    ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n);
+    n as i32
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_set_brightness(brightness: i32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.set_brightness(brightness))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_set_array_config(
+    sensor_type: i32,
+    data: *mut f32,
+    cap: usize,
+    len: i32,
+) -> i32 {
+    let Some(rt) = current_runtime() else {
+        return -1;
+    };
+    let slice_mut = if cap == 0 {
+        &mut []
+    } else if data.is_null() {
+        return ERR_INVAL;
+    } else {
+        slice::from_raw_parts_mut(data, cap)
+    };
+    rt.service.set_array_config(sensor_type, slice_mut, len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_get_sensor_sn(
+    sensor_type: i32,
+    sn: *mut u16,
+    len: usize,
+) -> i32 {
+    let Some(rt) = current_runtime() else {
+        return -1;
+    };
+    let slice_mut = if len == 0 {
+        &mut []
+    } else if sn.is_null() {
+        return ERR_INVAL;
+    } else {
+        slice::from_raw_parts_mut(sn, len)
+    };
+    rt.service.get_sensor_sn(sensor_type, slice_mut)
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_get_reg_data(sensor_type: i32) -> i32 {
+    current_runtime().map_or(-1, |rt| rt.service.get_reg_data(sensor_type))
+}
+
+#[no_mangle]
+pub extern "C" fn cit_rs_mis_check() {
+    if let Some(rt) = current_runtime() {
+        rt.service.mis_check();
     }
 }
