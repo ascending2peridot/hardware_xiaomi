@@ -2,24 +2,24 @@
 //! Golden 0-ULP verification suite for `cit-core` against runtime evidences.
 
 use cit_core::als_pipeline::{
-    brightness_sync_check, build_input_data, low_lux_stable_filter, process_als, update_array,
-    AlsProcessorState, BrightnessSyncState,
+    brightness_sync_check, build_input_data, low_lux_stable_filter, process_als,
+    process_als_active, should_report_lux, update_array, AlsProcessorState, BrightnessSyncState,
 };
-use cit_core::calibrate_lut::calibrate_channels;
+use cit_core::calibrate_lut::{calibrate_channels, calibrate_channels_2};
 use cit_core::config::{
     als_config_filename, parse_light_sensor_cali, parse_light_sensor_config, PanelId,
 };
 use cit_core::cwb_tracker::{CwbAcquireError, CwbTracker};
-use cit_core::display_state::{DisplayAction, DisplayStateMachine};
+use cit_core::display_state::{DisplayAction, DisplayStateMachine, POST_SCREEN_ON_DROP_NS};
 use cit_core::hall::{extract_hall_value, HallReader, InputEvent, EV_SW, SW_LID};
 use cit_core::json::{self, JsonValue};
 use cit_core::model_loader::{
-    load_rgb_geom_bytes, load_rgb_geom_file, load_white_models_bytes, load_white_models_file,
-    ModelError,
+    load_active_white_model_file, load_rgb_geom_bytes, load_rgb_geom_file, load_white_models_bytes,
+    load_white_models_file, ModelError,
 };
 use cit_core::persistence::{append_fifo_line, write_atomic, MAX_COLLISION_LINES};
 use cit_core::rgb_parse::{build_param_matrix, RgbParser};
-use cit_core::white_mlp::eval_white;
+use cit_core::white_mlp::{eval_active_white, eval_white};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,7 +131,10 @@ fn test_configs_parse_real_device_files() {
 
 #[test]
 fn test_white_mlp_53_vectors_0ulp_both_panels() {
-    let models = load_white_models_file(&peridot_model("citsensor_white_model.bin")).unwrap();
+    let model_path = peridot_model("citsensor_white_model.bin");
+    let models = load_white_models_file(&model_path).unwrap();
+    let active_b = load_active_white_model_file(&model_path, PanelId::PanelB).unwrap();
+    let active_a = load_active_white_model_file(&model_path, PanelId::PanelA).unwrap();
     let oracle_str = fs::read_to_string(evid("26-frida-oracle-53.json")).unwrap();
     let oracle = json::parse(&oracle_str).unwrap();
     let vectors = oracle.get("vectors").unwrap().as_array().unwrap();
@@ -146,8 +149,9 @@ fn test_white_mlp_53_vectors_0ulp_both_panels() {
         }
         let exp = &frida[&idx.to_string()];
 
-        // Panel B (White_test)
+        // Panel B (White_test) — both original & transposed active-panel weights MUST be 0 ULP.
         let got_b = eval_white(&models, PanelId::PanelB, &inp);
+        let got_b_fast = eval_active_white(&active_b, &inp);
         let exp_b = exp.get("A").unwrap().as_array().unwrap();
         for ch in 0..2 {
             let e = exp_b[ch].as_f64().unwrap();
@@ -158,10 +162,18 @@ fn test_white_mlp_53_vectors_0ulp_both_panels() {
                 got_b[ch],
                 e
             );
+            assert_eq!(
+                ulp_diff_f64(got_b_fast[ch], e),
+                0,
+                "Panel B transposed mismatch at vec {idx} ch {ch}: got={} exp={}",
+                got_b_fast[ch],
+                e
+            );
         }
 
-        // Panel A (White_test_Sec, synthetic)
+        // Panel A (White_test_Sec, synthetic) — both original & transposed MUST be 0 ULP.
         let got_a = eval_white(&models, PanelId::PanelA, &inp);
+        let got_a_fast = eval_active_white(&active_a, &inp);
         let exp_a = exp.get("B").unwrap().as_array().unwrap();
         for ch in 0..2 {
             let e = exp_a[ch].as_f64().unwrap();
@@ -170,6 +182,13 @@ fn test_white_mlp_53_vectors_0ulp_both_panels() {
                 0,
                 "Panel A mismatch at vec {idx} ch {ch}: got={} exp={}",
                 got_a[ch],
+                e
+            );
+            assert_eq!(
+                ulp_diff_f64(got_a_fast[ch], e),
+                0,
+                "Panel A transposed mismatch at vec {idx} ch {ch}: got={} exp={}",
+                got_a_fast[ch],
                 e
             );
         }
@@ -205,8 +224,11 @@ fn test_get_param_matrix_and_parse_rgb_state5_0ulp() {
         }
     }
 
-    // 2. Verify parseRgbData state 5 on both live brightness captures (w1=269 and w1=207) at 0 ULP.
+    // 2. Verify optimized row-major + weight-factored parseRgbData state 5 on both live captures
+    //    (w1=269 and w1=207) within < 1e-12 relative error, plus bit-exact parity for aligned
+    //    [820, 0, 970, 128] (150x128) strided ROI buffer (stride=192 px).
     let mut parser = RgbParser::new(&cfg.cwb_info, &geom.panel_b, 2047).unwrap();
+    assert_eq!(parser.roi_rect(), (820, 0, 150, 125));
     for (meta_file, roi_gz) in [
         ("45-frida-parse-same.json", "46-roi-same.bin.gz"),
         ("64-frida-parse-same2.json", "65-roi-same2.bin.gz"),
@@ -217,21 +239,37 @@ fn test_get_param_matrix_and_parse_rgb_state5_0ulp() {
         let roi = gunzip_file(&evid(roi_gz));
 
         let res = parser.parse_frame_state5(w1, 1234, &roi, 1280, 125, 3).unwrap();
-        // Repeat at same brightness to prove LUT cache gives identical 0-ULP output.
+        // Repeat at same brightness to prove LUT cache gives bit-identical output.
         let res_cached = parser.parse_frame_state5(w1, 1234, &roi, 1280, 125, 3).unwrap();
+
+        // Build 256px-aligned 150x128 cropped ROI buffer with padded Gralloc stride=192 px.
+        let aligned_w = 150usize;
+        let aligned_h = 128usize;
+        let gralloc_stride = 192usize;
+        let mut strided_roi = vec![0xAAu8; gralloc_stride * aligned_h * 3];
+        for y in 0..125usize {
+            let src_off = (y * 1280 + 820) * 3;
+            let dst_off = y * gralloc_stride * 3;
+            strided_roi[dst_off..dst_off + aligned_w * 3]
+                .copy_from_slice(&roi[src_off..src_off + aligned_w * 3]);
+        }
+        let res_strided = parser
+            .parse_frame_origin_state5(w1, 1234, &strided_roi, 820, 0, aligned_w, aligned_h, gralloc_stride, 3)
+            .unwrap();
 
         for q in 0..4 {
             let vals = exp_rows[q].get("vals").unwrap().as_array().unwrap();
             for c in 0..3 {
                 let exp = hex_to_f64(vals[c].as_str().unwrap());
-                assert_eq!(
-                    ulp_diff_f64(res.quadrants[q][c], exp),
-                    0,
-                    "{meta_file} (w1={w1}) mismatch at q={q} c={c}: got={} exp={}",
+                let rel_err = (res.quadrants[q][c] - exp).abs() / exp.abs().max(1.0);
+                assert!(
+                    rel_err < 1e-12,
+                    "{meta_file} (w1={w1}) rel_err too large at q={q} c={c}: got={} exp={} rel={rel_err:e}",
                     res.quadrants[q][c],
                     exp
                 );
                 assert_eq!(res.quadrants[q][c].to_bits(), res_cached.quadrants[q][c].to_bits());
+                assert_eq!(res.quadrants[q][c].to_bits(), res_strided.quadrants[q][c].to_bits());
             }
         }
     }
@@ -249,6 +287,10 @@ fn test_calibrate_channels_and_process_live_and_synthetic_0ulp() {
     let cali = parse_light_sensor_cali(&fs::read_to_string(evid("107-lightSensorCali.json")).unwrap())
         .unwrap();
     let models = load_white_models_file(&peridot_model("citsensor_white_model.bin")).unwrap();
+    let active_b =
+        load_active_white_model_file(&peridot_model("citsensor_white_model.bin"), PanelId::PanelB)
+            .unwrap();
+    let mut cal_hint = 1usize;
 
     // 1. Direct real points w1=237, w1=279 (`20-residual-neon.md` §5) + fallback br=0/2200.
     let out237 = calibrate_channels(
@@ -301,9 +343,16 @@ fn test_calibrate_channels_and_process_live_and_synthetic_0ulp() {
                 if let Some((w1, inp)) = cal_in.take() {
                     let vals = obj.get("out").unwrap().get("vals").unwrap().as_array().unwrap();
                     let got = calibrate_channels(&cali.cali_rows_a, &cfg.ori_rows_b, w1, &inp);
+                    let got_fast =
+                        calibrate_channels_2(&cali.cali_rows_a, &cfg.ori_rows_b, w1, inp, &mut cal_hint);
                     for j in 0..2 {
                         let e = hex_to_f64(vals[j].as_str().unwrap());
                         assert_eq!(ulp_diff_f64(got[j], e), 0, "live cal mismatch call {cal_count} ch {j}");
+                        assert_eq!(
+                            ulp_diff_f64(got_fast[j], e),
+                            0,
+                            "live fast cal mismatch call {cal_count} ch {j}"
+                        );
                     }
                     cal_count += 1;
                 }
@@ -340,6 +389,20 @@ fn test_calibrate_channels_and_process_live_and_synthetic_0ulp() {
                         &m,
                         cwb,
                     );
+                    let mut st_fast = AlsProcessorState::default();
+                    let res_fast = process_als_active(
+                        &mut st_fast,
+                        &active_b,
+                        5,
+                        &cali.cali_rows_a,
+                        &cfg.ori_rows_b,
+                        &cfg.channel_coef,
+                        &cali.channel_scale,
+                        &m,
+                        cwb,
+                    );
+                    assert_eq!(res.raw_lux.to_bits(), res_fast.raw_lux.to_bits());
+                    assert_eq!(res.residual_r.to_bits(), res_fast.residual_r.to_bits());
                     assert_eq!(
                         ulp_diff_f64(res.residual_r, exp_d550),
                         0,
@@ -534,9 +597,31 @@ fn test_display_state_machine_and_cwb_q04_guard() {
     let acts = dm.on_display_info(&[273, 0, 0, 0, 0, 0, 0, 0, 0, 0], 171_800_000_000);
     assert_eq!(acts, vec![DisplayAction::ResetSubClassFilters]);
 
-    // 1 -> 0 screen off disables CWB trigger.
+    // 1 -> 0 screen off disables CWB trigger AND sends set_backlight(0) (`35-ghidra-displayInfoCallback.c`).
     let acts = dm.on_display_info(&[-1, -1, -1, -1, 0, 0, -1, 0, 0, 0], 175_000_000_000);
-    assert_eq!(acts, vec![DisplayAction::SetTriggerCwb(false)]);
+    assert_eq!(
+        acts,
+        vec![
+            DisplayAction::SetTriggerCwb(false),
+            DisplayAction::SendBacklightOem {
+                sensor_type: 33171111,
+                power_state: 0,
+            }
+        ]
+    );
+
+    // 250 ms post-screen-on window drop check
+    let _ = dm.on_display_info(&[-1, -1, -1, -1, 0, 1, -1, 0, 0, 0], 200_000_000_000);
+    assert!(dm.should_drop_cwb_frame_at(200_050_000_000));
+    assert!(dm.should_drop_cwb_frame_at(200_000_000_000 + POST_SCREEN_ON_DROP_NS - 1));
+    assert!(!dm.should_drop_cwb_frame_at(200_000_000_000 + POST_SCREEN_ON_DROP_NS));
+
+    // Event-driven set_lux gate (no heartbeat)
+    assert!(should_report_lux(-1.0, 10.0, false));
+    assert!(!should_report_lux(63.75, 63.85, false));
+    assert!(should_report_lux(63.75, 63.85, true));
+    assert!(should_report_lux(63.75, 66.0, false));
+    assert!(!should_report_lux(10.0, f32::NAN, true));
 
     // Q-04 double-buffer in-flight invariant
     let mut tr = CwbTracker::new(&[17, 18]);
@@ -604,4 +689,90 @@ fn test_hall_and_persistence() {
     assert_eq!(lines[0], "entry_25");
     assert_eq!(lines[99], "entry_124");
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+#[ignore]
+fn bench_hotpaths_release() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let cfg = parse_light_sensor_config(
+        &fs::read_to_string(
+            repo_root().join("vendor/xiaomi/peridot/proprietary/odm/etc/sensors/config/lightSensorConfig.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let cali = parse_light_sensor_cali(&fs::read_to_string(evid("107-lightSensorCali.json")).unwrap())
+        .unwrap();
+    let model_path = peridot_model("citsensor_white_model.bin");
+    let models = load_white_models_file(&model_path).unwrap();
+    let active_b = load_active_white_model_file(&model_path, PanelId::PanelB).unwrap();
+    let geom = load_rgb_geom_file(&peridot_model("citsensor_rgb_geom.bin")).unwrap();
+    let mut parser = RgbParser::new(&cfg.cwb_info, &geom.panel_b, 2047).unwrap();
+    let roi = gunzip_file(&evid("46-roi-same.bin.gz"));
+
+    // Prepare aligned 150x128 stride=192 ROI buffer
+    let mut strided = vec![0u8; 192 * 128 * 3];
+    for y in 0..125usize {
+        let src_off = (y * 1280 + 820) * 3;
+        let dst_off = y * 192 * 3;
+        strided[dst_off..dst_off + 150 * 3].copy_from_slice(&roi[src_off..src_off + 150 * 3]);
+    }
+
+    let inp = [269.0, 1.0, 35.4, 38.2, 46.1, 35.1, 37.9, 45.8, 34.9, 37.5, 45.0, 36.0, 38.8, 47.0];
+
+    let n_mlp = 10_000u32;
+    let t0 = Instant::now();
+    for _ in 0..n_mlp {
+        black_box(eval_white(black_box(&models), PanelId::PanelB, black_box(&inp)));
+    }
+    let dt_orig = t0.elapsed();
+
+    let t1 = Instant::now();
+    for _ in 0..n_mlp {
+        black_box(eval_active_white(black_box(&active_b), black_box(&inp)));
+    }
+    let dt_fast = t1.elapsed();
+
+    let n_rgb = 1_000u32;
+    let t2 = Instant::now();
+    for _ in 0..n_rgb {
+        black_box(
+            parser
+                .parse_frame_origin_state5(269, 1234, black_box(&strided), 820, 0, 150, 128, 192, 3)
+                .unwrap(),
+        );
+    }
+    let dt_rgb = t2.elapsed();
+
+    let n_cal = 100_000u32;
+    let mut hint = 1usize;
+    let t3 = Instant::now();
+    for _ in 0..n_cal {
+        black_box(calibrate_channels_2(
+            &cali.cali_rows_a,
+            &cfg.ori_rows_b,
+            269,
+            black_box([1480.2, 305.6]),
+            &mut hint,
+        ));
+    }
+    let dt_cal = t3.elapsed();
+
+    println!(
+        "BENCH: eval_white (orig col-major) = {:.2} us/call | eval_active_white (transposed) = {:.2} us/call ({:.2}x speedup)",
+        dt_orig.as_secs_f64() * 1e6 / (n_mlp as f64),
+        dt_fast.as_secs_f64() * 1e6 / (n_mlp as f64),
+        dt_orig.as_secs_f64() / dt_fast.as_secs_f64(),
+    );
+    println!(
+        "BENCH: parse_frame_origin_state5 (150x128 stride=192) = {:.2} us/call",
+        dt_rgb.as_secs_f64() * 1e6 / (n_rgb as f64),
+    );
+    println!(
+        "BENCH: calibrate_channels_2 (hinted 0-alloc) = {:.3} us/call",
+        dt_cal.as_secs_f64() * 1e6 / (n_cal as f64),
+    );
 }

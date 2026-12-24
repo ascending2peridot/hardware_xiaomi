@@ -41,6 +41,12 @@ pub trait CitOps: Send + Sync {
     fn read_flatmode(&self) -> Option<i32> {
         None
     }
+
+    /// Enables or disables the HIDL raw ALS sensor (`33171111`) across screen-on/off transitions.
+    fn set_hidl_sensor_enabled(&self, _enabled: bool) {}
+
+    /// Notifies the C++ Gralloc/CWB bridge of display power transitions (lazy free on screen-off).
+    fn on_display_power_changed(&self, _screen_on: bool) {}
 }
 
 /// Real Linux/Android sysfs + C++ bridge implementation of `CitOps`.
@@ -118,5 +124,13 @@ impl CitOps for AndroidCitOps {
     fn read_flatmode(&self) -> Option<i32> {
         let p = self.mi_display_dir.join("flatmode_check");
         fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
+    }
+
+    fn set_hidl_sensor_enabled(&self, enabled: bool) {
+        crate::ffi::hidl_sensors_set_enabled(enabled);
+    }
+
+    fn on_display_power_changed(&self, screen_on: bool) {
+        crate::ffi::bridge_on_display_power(screen_on);
     }
 }

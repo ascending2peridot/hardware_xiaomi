@@ -4,7 +4,8 @@
 //! so crashes produce standard Android tombstones.
 
 use cit_core::config::{als_config_filename, parse_light_sensor_cali, parse_light_sensor_config, PanelId};
-use cit_core::model_loader::{load_rgb_geom_file, load_white_models_file};
+use cit_core::model_loader::{load_active_white_model_file, load_rgb_geom_file, ActiveWhiteModel};
+use cit_core::rgb_parse::RgbParser;
 use cit_daemon::aidl_service::{CitServiceCore, RuntimeConfigSnapshot};
 use cit_daemon::ffi::{self, DaemonRuntime};
 use cit_daemon::ops::AndroidCitOps;
@@ -18,7 +19,7 @@ use cit_qsh::qrtr::QrtrSocket;
 use cit_qsh::transport::QshClient;
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, Mutex};
 
 const ODM_SENSOR_CONFIG_DIR: &str = "/odm/etc/sensors/config";
@@ -33,8 +34,8 @@ fn load_runtime_assets(
 ) -> Result<
     (
         RuntimeConfigSnapshot,
-        cit_core::model_loader::WhiteModels,
-        cit_core::model_loader::RgbGeomTables,
+        ActiveWhiteModel,
+        RgbParser,
     ),
     String,
 > {
@@ -65,21 +66,27 @@ fn load_runtime_assets(
         }
     };
 
-    let models = load_white_models_file(&cfg_dir.join(WHITE_MODEL_FILE))
+    let model = load_active_white_model_file(&cfg_dir.join(WHITE_MODEL_FILE), panel)
         .map_err(|e| format!("white model load failed: {e}"))?;
     let geom = load_rgb_geom_file(&cfg_dir.join(RGB_GEOM_FILE))
         .map_err(|e| format!("rgb geom load failed: {e}"))?;
+    let rings = match panel {
+        PanelId::PanelB => &geom.panel_b,
+        PanelId::PanelA => &geom.panel_a,
+    };
+    let rgb_parser = RgbParser::new(&config.cwb_info, rings, 2047)
+        .map_err(|e| format!("rgb parser init failed: {e}"))?;
 
     cit_info!(
-        "Loaded config {} (ori_rows={}, center={:?}, radius={:?}, pow_para={:?}) + binary models/geom CRC OK",
+        "Loaded config {} (ori_rows={}, center={:?}, roi={:?}, pow_para={:?}) + active-panel transposed model/geom CRC OK",
         cfg_path.display(),
         config.ori_rows_b.len(),
         config.cwb_info.center,
-        config.cwb_info.radius,
+        rgb_parser.roi_rect(),
         config.cwb_info.pow_para
     );
 
-    Ok((RuntimeConfigSnapshot { config, cali }, models, geom))
+    Ok((RuntimeConfigSnapshot { config, cali }, model, rgb_parser))
 }
 
 fn open_qsh_dispatcher() -> Arc<dyn QshDispatcher> {
@@ -109,13 +116,16 @@ fn main() {
     let cfg_dir = Path::new(ODM_SENSOR_CONFIG_DIR);
     let cali_path = Path::new(PERSIST_CALI_PATH);
 
-    let (snapshot, models, geom) = match load_runtime_assets(cfg_dir, cali_path, panel) {
+    let (snapshot, model, rgb_parser) = match load_runtime_assets(cfg_dir, cali_path, panel) {
         Ok(v) => v,
         Err(e) => {
             cit_error!("Fatal initialization error: {e}");
             std::process::exit(1);
         }
     };
+
+    let (roi_x0, roi_y0, roi_w, roi_h) = rgb_parser.roi_rect();
+    ffi::bridge_set_roi(roi_x0 as u32, roi_y0 as u32, roi_w as u32, roi_h as u32);
 
     if let Err(rc) = ffi::bridge_register_callbacks() {
         cit_warn!("bridge_register_callbacks returned {rc}");
@@ -125,24 +135,16 @@ fn main() {
     }
 
     let cwb_handles = ffi::bridge_get_cwb_handles();
-    cit_info!("CWB double-buffer handles registered: {cwb_handles:?}");
+    cit_info!("CWB 2-slot handles registered: {cwb_handles:?}");
     let (cwb_tx, cwb_rx) = mpsc::sync_channel(16);
     let service = Arc::new(CitServiceCore::new(ops.clone(), snapshot, cwb_tx));
 
-    let engine = match PipelineEngine::new(
+    let engine = Arc::new(Mutex::new(PipelineEngine::new_with_parser(
         panel,
-        &service,
-        Arc::new(models),
-        &geom,
+        Arc::new(model),
+        Arc::new(Mutex::new(rgb_parser)),
         &cwb_handles,
-    ) {
-        Ok(e) => Arc::new(Mutex::new(e)),
-        Err(e) => {
-            cit_error!("Fatal pipeline initialization error: {e}");
-            ffi::bridge_shutdown();
-            std::process::exit(1);
-        }
-    };
+    )));
 
     let qsh = open_qsh_dispatcher();
     let runtime = Arc::new(DaemonRuntime {
@@ -155,7 +157,7 @@ fn main() {
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _cwb_worker = spawn_cwb_dump_worker(cwb_rx, engine.clone(), ops.clone());
-    let _display_worker = spawn_display_info_worker(
+    let mut display_worker = spawn_display_info_worker(
         engine.clone(),
         ops.clone(),
         qsh.clone(),
@@ -176,7 +178,7 @@ fn main() {
         );
         if let Err(rc) = ffi::aidl_ndk_run() {
             cit_error!("Fatal: ICitSensorService/default registration failed ({rc})");
-            stop_flag.store(true, Ordering::Relaxed);
+            display_worker.shutdown();
             ffi::hidl_sensors_stop();
             ffi::bridge_shutdown();
             ffi::clear_runtime();
@@ -193,7 +195,7 @@ fn main() {
         );
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
+    display_worker.shutdown();
     ffi::hidl_sensors_stop();
     ffi::bridge_shutdown();
     ffi::clear_runtime();

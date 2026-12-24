@@ -6,6 +6,7 @@
 //! appear immediately in `logcat -s CitSensorService` while hotpath telemetry is rate-limited
 //! (default 5 s) unless verbose logging is enabled via `enableCitSensorServiceLog(true)`.
 
+use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const ANDROID_LOG_DEBUG: i32 = 3;
@@ -13,7 +14,8 @@ pub const ANDROID_LOG_INFO: i32 = 4;
 pub const ANDROID_LOG_WARN: i32 = 5;
 pub const ANDROID_LOG_ERROR: i32 = 6;
 
-pub const DEFAULT_TELEMETRY_INTERVAL_NS: u64 = 5_000_000_000;
+/// Reduced telemetry cadence (60 s instead of 5 s) to minimize `logd` wakeups during normal use.
+pub const DEFAULT_TELEMETRY_INTERVAL_NS: u64 = 60_000_000_000;
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 
@@ -31,19 +33,59 @@ extern "C" {
         -> i32;
 }
 
-pub fn write_log(prio: i32, msg: &str) {
+struct StackLogBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl StackLogBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 512],
+            len: 0,
+        }
+    }
+
+    #[cfg(not(android_soong))]
+    #[inline]
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    #[cfg(android_soong)]
+    #[inline]
+    fn finish_cstr(&mut self) -> *const std::ffi::c_char {
+        let end = self.len.min(self.buf.len() - 1);
+        self.buf[end] = 0;
+        self.buf.as_ptr().cast()
+    }
+}
+
+impl fmt::Write for StackLogBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let max_len = self.buf.len() - 1;
+        for b in s.bytes() {
+            if self.len >= max_len {
+                break;
+            }
+            self.buf[self.len] = if b == 0 { b' ' } else { b };
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Zero-allocation formatted logger writing directly into a 512-byte stack buffer.
+pub fn write_fmt(prio: i32, args: fmt::Arguments<'_>) {
+    let mut stack = StackLogBuf::new();
+    let _ = stack.write_fmt(args);
     #[cfg(android_soong)]
     {
-        use std::ffi::CString;
         const TAG: &[u8] = b"CitSensorService\0";
-        let sanitized: Vec<u8> = msg
-            .bytes()
-            .map(|b| if b == 0 { b' ' } else { b })
-            .collect();
-        if let Ok(cmsg) = CString::new(sanitized) {
-            unsafe {
-                __android_log_write(prio, TAG.as_ptr().cast(), cmsg.as_ptr());
-            }
+        let ptr = stack.finish_cstr();
+        unsafe {
+            __android_log_write(prio, TAG.as_ptr().cast(), ptr);
         }
     }
     #[cfg(not(android_soong))]
@@ -55,8 +97,12 @@ pub fn write_log(prio: i32, msg: &str) {
             ANDROID_LOG_ERROR => 'E',
             _ => 'I',
         };
-        eprintln!("[CitSensorService][{lvl}] {msg}");
+        eprintln!("[CitSensorService][{lvl}] {}", stack.as_str());
     }
+}
+
+pub fn write_log(prio: i32, msg: &str) {
+    write_fmt(prio, format_args!("{msg}"));
 }
 
 /// Lock-free rate limiter for hotpath telemetry and repeated error messages.
@@ -101,21 +147,21 @@ impl LogThrottle {
 #[macro_export]
 macro_rules! cit_info {
     ($($arg:tt)*) => {
-        $crate::log::write_log($crate::log::ANDROID_LOG_INFO, &format!($($arg)*))
+        $crate::log::write_fmt($crate::log::ANDROID_LOG_INFO, format_args!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! cit_warn {
     ($($arg:tt)*) => {
-        $crate::log::write_log($crate::log::ANDROID_LOG_WARN, &format!($($arg)*))
+        $crate::log::write_fmt($crate::log::ANDROID_LOG_WARN, format_args!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! cit_error {
     ($($arg:tt)*) => {
-        $crate::log::write_log($crate::log::ANDROID_LOG_ERROR, &format!($($arg)*))
+        $crate::log::write_fmt($crate::log::ANDROID_LOG_ERROR, format_args!($($arg)*))
     };
 }
 
@@ -123,7 +169,7 @@ macro_rules! cit_error {
 macro_rules! cit_debug {
     ($($arg:tt)*) => {
         if $crate::log::is_verbose() {
-            $crate::log::write_log($crate::log::ANDROID_LOG_DEBUG, &format!($($arg)*));
+            $crate::log::write_fmt($crate::log::ANDROID_LOG_DEBUG, format_args!($($arg)*));
         }
     };
 }

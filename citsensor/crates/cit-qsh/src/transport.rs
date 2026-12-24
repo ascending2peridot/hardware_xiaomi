@@ -4,12 +4,13 @@
 //! and 7-second operation timeout (`24-qmi-native-spec.md`, `103`–`106`).
 
 use crate::proto::{
-    decode_oem_config_event, encode_oem_config_request, OemConfigCmd, OemConfigEvent, Suid,
+    decode_oem_config_event, encode_oem_config_request_into, OemConfigCmd, OemConfigEvent, Suid,
     OEM_CONFIG_EVENT_MSG_ID,
 };
 use crate::qmi::{
-    decode_sns_client_report_ind, decode_sns_client_resp, encode_sns_client_req, parse_header,
-    QmiError, QMI_CTL_IND, QMI_CTL_RESP, SNS_CLIENT_REPORT_IND_MSG_ID, SNS_CLIENT_REQ_MSG_ID,
+    decode_sns_client_report_ind, decode_sns_client_resp, encode_sns_client_req_into,
+    parse_header, QmiError, QMI_CTL_IND, QMI_CTL_RESP, SNS_CLIENT_REPORT_IND_MSG_ID,
+    SNS_CLIENT_REQ_MSG_ID,
 };
 use crate::qrtr::{
     QrtrAddr, QrtrCtrlPkt, QrtrError, QrtrIo, QRTR_TYPE_DEL_SERVER, QRTR_TYPE_NEW_SERVER,
@@ -83,7 +84,7 @@ pub struct QshClient<T: QrtrIo> {
     server: Option<QrtrAddr>,
     next_txn_id: u16,
     timeout: Duration,
-    rx_buf: [u8; 4096],
+    rx_buf: [u8; 1024],
     relookup_count: u64,
     skipped_indications: u64,
     last_skipped_event_id: Option<u32>,
@@ -97,7 +98,7 @@ impl<T: QrtrIo> QshClient<T> {
             server: None,
             next_txn_id: 1,
             timeout: DEFAULT_OEM_TIMEOUT,
-            rx_buf: [0u8; 4096],
+            rx_buf: [0u8; 1024],
             relookup_count: 0,
             skipped_indications: 0,
             last_skipped_event_id: None,
@@ -189,13 +190,16 @@ impl<T: QrtrIo> QshClient<T> {
         };
 
         let txn_id = self.alloc_txn_id();
-        let proto = encode_oem_config_request(self.suid, cmd);
-        let qmi_req = encode_sns_client_req(txn_id, &proto)?;
-        self.io.send_to(server, &qmi_req)?;
+        let mut proto_buf = [0u8; 64];
+        let proto_len = encode_oem_config_request_into(self.suid, cmd, &mut proto_buf);
+        let mut qmi_buf = [0u8; 128];
+        let qmi_len = encode_sns_client_req_into(txn_id, &proto_buf[..proto_len], &mut qmi_buf)?;
+        self.io.send_to(server, &qmi_buf[..qmi_len])?;
 
         let deadline = Instant::now() + self.timeout;
         let mut resp_report_id: Option<u64> = None;
-        let mut pending_events: Vec<(u64, OemConfigEvent)> = Vec::new();
+        let mut pending_events: [Option<(u64, OemConfigEvent)>; 8] = Default::default();
+        let mut pending_len: usize = 0;
 
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -235,13 +239,17 @@ impl<T: QrtrIo> QshClient<T> {
                 }
                 let rid = resp.report_id.ok_or(QmiError::MissingTlv(0x10))?;
                 resp_report_id = Some(rid);
-                if let Some(idx) = pending_events.iter().position(|(ev_rid, _)| *ev_rid == rid) {
-                    let (_, ev) = pending_events.remove(idx);
-                    return Ok(OemAck {
-                        txn_id,
-                        report_id: rid,
-                        event: ev,
-                    });
+                for slot in &mut pending_events[..pending_len] {
+                    if let Some((ev_rid, _)) = slot {
+                        if *ev_rid == rid {
+                            let (_, ev) = slot.take().unwrap();
+                            return Ok(OemAck {
+                                txn_id,
+                                report_id: rid,
+                                event: ev,
+                            });
+                        }
+                    }
                 }
             } else if hdr.ctl == QMI_CTL_IND && hdr.msg_id == SNS_CLIENT_REPORT_IND_MSG_ID {
                 let ind = match decode_sns_client_report_ind(pkt) {
@@ -274,8 +282,9 @@ impl<T: QrtrIo> QshClient<T> {
                     self.skipped_indications += 1;
                     continue;
                 }
-                if pending_events.len() < 16 {
-                    pending_events.push((ind.report_id, ev));
+                if pending_len < pending_events.len() {
+                    pending_events[pending_len] = Some((ind.report_id, ev));
+                    pending_len += 1;
                 }
             }
         }

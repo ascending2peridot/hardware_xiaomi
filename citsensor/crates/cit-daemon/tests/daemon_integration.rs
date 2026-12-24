@@ -13,13 +13,17 @@ use cit_daemon::aidl_service::{
     CitServiceCore, CwbDumpRequest, RuntimeConfigSnapshot, ERR_INVAL, ERR_NOT_SUP, ERR_OK,
     LOCAL_CFG_CHANNEL_COEF, LOCAL_CFG_CHANNEL_SCALE,
 };
+use cit_daemon::disp_feature::{
+    parse_disp_events, DispFeatureEvent, MI_DISP_EVENT_51_BRIGHTNESS, MI_DISP_EVENT_FLAT_MODE,
+    MI_DISP_EVENT_POWER,
+};
 use cit_daemon::ffi::{
     cit_rs_calibrate, cit_rs_channel_calibrate, cit_rs_collect_data, cit_rs_enable_log,
     cit_rs_get_calibrated, cit_rs_get_config, cit_rs_get_hall_event, cit_rs_get_reg_data,
     cit_rs_get_sensor_sn, cit_rs_init_hall_socket, cit_rs_mis_check, cit_rs_on_cwb_done,
-    cit_rs_on_cwb_error, cit_rs_on_display_info, cit_rs_on_sensor_sample, cit_rs_selftest,
-    cit_rs_set_array_config, cit_rs_set_brightness, cit_rs_set_config, cit_rs_trigger_cwb_dump,
-    clear_runtime, install_runtime, DaemonRuntime,
+    cit_rs_on_cwb_done_ex, cit_rs_on_cwb_error, cit_rs_on_display_info, cit_rs_on_sensor_sample,
+    cit_rs_selftest, cit_rs_set_array_config, cit_rs_set_brightness, cit_rs_set_config,
+    cit_rs_trigger_cwb_dump, clear_runtime, install_runtime, DaemonRuntime,
 };
 use cit_daemon::ops::CitOps;
 use cit_daemon::workers::{spawn_cwb_dump_worker, PipelineEngine, QshWorkerHandle};
@@ -46,6 +50,8 @@ struct FakeCitOps {
     write_count: AtomicU64,
     submitted_handles: Mutex<Vec<u64>>,
     cwb_trigger_enabled: AtomicBool,
+    hidl_sensor_enabled: AtomicBool,
+    display_power_on: AtomicBool,
     hall_path: PathBuf,
     now_ns: AtomicU64,
 }
@@ -58,6 +64,8 @@ impl FakeCitOps {
             write_count: AtomicU64::new(0),
             submitted_handles: Mutex::new(Vec::new()),
             cwb_trigger_enabled: AtomicBool::new(true),
+            hidl_sensor_enabled: AtomicBool::new(true),
+            display_power_on: AtomicBool::new(true),
             hall_path,
             now_ns: AtomicU64::new(1_000_000_000),
         }
@@ -94,6 +102,14 @@ impl CitOps for FakeCitOps {
 
     fn monotonic_time_ns(&self) -> u64 {
         self.now_ns.fetch_add(10_000_000, Ordering::SeqCst)
+    }
+
+    fn set_hidl_sensor_enabled(&self, enabled: bool) {
+        self.hidl_sensor_enabled.store(enabled, Ordering::SeqCst);
+    }
+
+    fn on_display_power_changed(&self, screen_on: bool) {
+        self.display_power_on.store(screen_on, Ordering::SeqCst);
     }
 }
 
@@ -338,12 +354,27 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
     assert_eq!(qsh.lux_log.lock().unwrap().len(), 1);
     assert_eq!(qsh.lux_log.lock().unwrap()[0], out.output_lux);
 
-    // 4. Screen OFF (1 -> 0) disables CWB trigger and clears in-flight state.
+    // Identical consecutive sample is suppressed by event-driven change gate (no heartbeat).
+    let _ = engine
+        .on_sensor_sample(&svc, 269, 1000, [14905.264, 1947.3684, 19.0, 1024.0], &mut qsh)
+        .unwrap()
+        .unwrap();
+    assert_eq!(qsh.lux_log.lock().unwrap().len(), 1);
+
+    // 4. Screen OFF (1 -> 0) disables CWB trigger, sends set_backlight(0), disables HIDL sensor,
+    //    notifies Gralloc power-off, clears in-flight state, and short-circuits sensor samples.
     engine
         .handle_display_info(&[-1, -1, -1, -1, 0, 0, -1, 0, 0, 0], ops.as_ref(), &mut qsh)
         .unwrap();
     assert!(!ops.cwb_trigger_enabled.load(Ordering::SeqCst));
+    assert!(!ops.hidl_sensor_enabled.load(Ordering::SeqCst));
+    assert!(!ops.display_power_on.load(Ordering::SeqCst));
+    assert_eq!(*qsh.backlight_log.lock().unwrap(), vec![1, 0]);
     assert_eq!(engine.cwb.in_flight_count(), 0);
+    assert!(engine
+        .on_sensor_sample(&svc, 0, 0, [14905.264, 1947.3684, 19.0, 1024.0], &mut qsh)
+        .unwrap()
+        .is_none());
 
     // 5. Async `qsh_io` worker delivers commands without blocking caller.
     let rec = RecordingQsh::default();
@@ -359,8 +390,11 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
     assert_eq!(*lux_log.lock().unwrap(), vec![42.5]);
 }
 
+static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
+    let _rt_guard = TEST_RUNTIME_LOCK.lock().unwrap();
     let ops = Arc::new(FakeCitOps::new(PathBuf::from("/dev/null")));
     let (cwb_tx, cwb_rx) = mpsc::sync_channel(16);
     let svc = Arc::new(CitServiceCore::new(ops.clone(), load_real_snapshot(), cwb_tx));
@@ -464,4 +498,106 @@ fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
     clear_runtime();
     drop(svc);
     let _ = cwb_worker.join();
+}
+
+#[test]
+fn test_disp_feature_event_parser_and_strided_roi_validation() {
+    // Build packed kernel `struct disp_event_resp` records (12 B header + 4 B u32 payload):
+    // 1. Primary display POWER = 0 (MI_DISP_POWER_ON -> logical 1)
+    // 2. Primary display 51_BRIGHTNESS = 584
+    // 3. Secondary display (disp_id = 1) FLAT_MODE = 1 (must be ignored for primary!)
+    // 4. Primary display FLAT_MODE = 1
+    // 5. Primary display POWER = 5 (MI_DISP_POWER_OFF -> logical 0)
+    // 6. Trailing truncated garbage (must never panic)
+    let mut pkt = Vec::new();
+    let push_rec = |buf: &mut Vec<u8>, disp_id: i32, ev_type: u32, val: u32| {
+        buf.extend_from_slice(&disp_id.to_le_bytes());
+        buf.extend_from_slice(&ev_type.to_le_bytes());
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    };
+    push_rec(&mut pkt, 0, MI_DISP_EVENT_POWER, 0);
+    push_rec(&mut pkt, 0, MI_DISP_EVENT_51_BRIGHTNESS, 584);
+    push_rec(&mut pkt, 1, MI_DISP_EVENT_FLAT_MODE, 1);
+    push_rec(&mut pkt, 0, MI_DISP_EVENT_FLAT_MODE, 1);
+    push_rec(&mut pkt, 0, MI_DISP_EVENT_POWER, 5);
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x00]); // truncated tail
+
+    let mut events = Vec::new();
+    parse_disp_events(&pkt, 0, |ev| events.push(ev));
+    assert_eq!(
+        events,
+        vec![
+            DispFeatureEvent::Power(1),
+            DispFeatureEvent::Brightness(584),
+            DispFeatureEvent::FlatMode(1),
+            DispFeatureEvent::Power(0),
+        ]
+    );
+
+    // Verify `cit_rs_on_cwb_done_ex` returns 0 on valid aligned [820,0,970,128] strided ROI
+    // and < 0 on invalid geometry (stride < width), enabling C++ automatic fallback.
+    let _rt_guard = TEST_RUNTIME_LOCK.lock().unwrap();
+    let ops = Arc::new(FakeCitOps::new(PathBuf::from("/dev/null")));
+    let (cwb_tx, _cwb_rx) = mpsc::sync_channel(8);
+    let svc = Arc::new(CitServiceCore::new(ops.clone(), load_real_snapshot(), cwb_tx));
+    let models = Arc::new(
+        load_white_models_file(
+            &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_white_model.bin"),
+        )
+        .unwrap(),
+    );
+    let geom = load_rgb_geom_file(
+        &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_rgb_geom.bin"),
+    )
+    .unwrap();
+    let engine = Arc::new(Mutex::new(
+        PipelineEngine::new(PanelId::PanelB, &svc, models, &geom, &[17, 18]).unwrap(),
+    ));
+    let qsh = Arc::new(QshWorkerHandle::spawn(RecordingQsh::default()));
+    install_runtime(Arc::new(DaemonRuntime {
+        service: svc.clone(),
+        pipeline: engine.clone(),
+        ops: ops.clone(),
+        qsh: qsh.clone(),
+    }));
+
+    // Acquire slot 17
+    {
+        let mut eng = engine.lock().unwrap();
+        let (_, hid) = eng.cwb.acquire_for_submit(1_000).unwrap();
+        assert_eq!(hid, 17);
+    }
+    let roi_buf = vec![64u8; 192 * 128 * 3];
+    let ok_rc = unsafe {
+        cit_rs_on_cwb_done_ex(
+            17,
+            roi_buf.as_ptr(),
+            820,
+            0,
+            150,
+            128,
+            192,
+            2_000,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(ok_rc, 0);
+
+    // Invalid stride < width must return < 0 (triggers C++ ROI -> FullPanel fallback).
+    let bad_rc = unsafe {
+        cit_rs_on_cwb_done_ex(
+            18,
+            roi_buf.as_ptr(),
+            820,
+            0,
+            150,
+            128,
+            128,
+            3_000,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(bad_rc < 0);
+    clear_runtime();
 }

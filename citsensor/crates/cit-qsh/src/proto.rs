@@ -60,20 +60,6 @@ impl fmt::Display for ProtoError {
 
 impl std::error::Error for ProtoError {}
 
-fn write_varint(out: &mut Vec<u8>, mut v: u64) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
 fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ProtoError> {
     let mut val = 0u64;
     let mut shift = 0u32;
@@ -130,55 +116,96 @@ fn skip_field(buf: &[u8], pos: &mut usize, wire_type: u8) -> Result<(), ProtoErr
     }
 }
 
-/// Encodes `sns_client_request_msg` envelope (42 B for `SetLux`, 39 B for `SetBacklight`).
-pub fn encode_oem_config_request(suid: Suid, cmd: OemConfigCmd) -> Vec<u8> {
-    let mut oem_payload = Vec::with_capacity(8);
+fn write_varint_slice(out: &mut [u8], pos: &mut usize, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        out[*pos] = byte;
+        *pos += 1;
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Zero-allocation encoder for `sns_client_request_msg` envelope into a fixed 64-byte stack buffer
+/// (39 B for `SetBacklight`, 42 B for `SetLux`). Returns the number of bytes written.
+pub fn encode_oem_config_request_into(
+    suid: Suid,
+    cmd: OemConfigCmd,
+    out: &mut [u8; 64],
+) -> usize {
+    let mut oem_payload = [0u8; 16];
+    let mut oem_len = 0usize;
     match cmd {
         OemConfigCmd::SetLux(lux) => {
             // field 1 (varint) = 15 (0x08 0x0f)
-            oem_payload.push(0x08);
-            write_varint(&mut oem_payload, OEM_CMD_SET_LUX as u64);
+            oem_payload[oem_len] = 0x08;
+            oem_len += 1;
+            write_varint_slice(&mut oem_payload, &mut oem_len, OEM_CMD_SET_LUX as u64);
             // field 11 (fixed32 float, tag (11<<3)|5 = 0x5d)
-            oem_payload.push(0x5d);
-            oem_payload.extend_from_slice(&lux.to_le_bytes());
+            oem_payload[oem_len] = 0x5d;
+            oem_len += 1;
+            oem_payload[oem_len..oem_len + 4].copy_from_slice(&lux.to_le_bytes());
+            oem_len += 4;
         }
         OemConfigCmd::SetBacklight(state) => {
             // field 1 (varint) = 5 (0x08 0x05)
-            oem_payload.push(0x08);
-            write_varint(&mut oem_payload, OEM_CMD_SET_BACKLIGHT as u64);
+            oem_payload[oem_len] = 0x08;
+            oem_len += 1;
+            write_varint_slice(&mut oem_payload, &mut oem_len, OEM_CMD_SET_BACKLIGHT as u64);
             // field 9 (varint, tag (9<<3)|0 = 0x48)
-            oem_payload.push(0x48);
-            write_varint(&mut oem_payload, state as u64);
+            oem_payload[oem_len] = 0x48;
+            oem_len += 1;
+            write_varint_slice(&mut oem_payload, &mut oem_len, state as u64);
         }
     }
 
     // sns_std_request: field 2 (0x12) = length-delimited oem_payload
-    let mut std_req = Vec::with_capacity(2 + oem_payload.len());
-    std_req.push(0x12);
-    write_varint(&mut std_req, oem_payload.len() as u64);
-    std_req.extend_from_slice(&oem_payload);
+    let mut std_req = [0u8; 20];
+    let mut std_len = 0usize;
+    std_req[std_len] = 0x12;
+    std_len += 1;
+    write_varint_slice(&mut std_req, &mut std_len, oem_len as u64);
+    std_req[std_len..std_len + oem_len].copy_from_slice(&oem_payload[..oem_len]);
+    std_len += oem_len;
 
-    let mut out = Vec::with_capacity(42);
+    let mut pos = 0usize;
     // field 1 (0x0a): sns_std_suid (len 18 = 0x12)
-    out.push(0x0a);
-    out.push(18);
-    out.push(0x09); // fixed64 low
-    out.extend_from_slice(&suid.low_bytes);
-    out.push(0x11); // fixed64 high
-    out.extend_from_slice(&suid.high_bytes);
+    out[pos] = 0x0a;
+    out[pos + 1] = 18;
+    out[pos + 2] = 0x09; // fixed64 low
+    out[pos + 3..pos + 11].copy_from_slice(&suid.low_bytes);
+    out[pos + 11] = 0x11; // fixed64 high
+    out[pos + 12..pos + 20].copy_from_slice(&suid.high_bytes);
+    pos += 20;
 
     // field 2 (0x15): fixed32 msg_id = 0x0800
-    out.push(0x15);
-    out.extend_from_slice(&OEM_CONFIG_REQ_MSG_ID.to_le_bytes());
+    out[pos] = 0x15;
+    out[pos + 1..pos + 5].copy_from_slice(&OEM_CONFIG_REQ_MSG_ID.to_le_bytes());
+    pos += 5;
 
     // field 3 (0x1a): suspend_config { field1=1, field2=1 }
-    out.extend_from_slice(&[0x1a, 0x04, 0x08, 0x01, 0x10, 0x01]);
+    out[pos..pos + 6].copy_from_slice(&[0x1a, 0x04, 0x08, 0x01, 0x10, 0x01]);
+    pos += 6;
 
     // field 4 (0x22): sns_std_request
-    out.push(0x22);
-    write_varint(&mut out, std_req.len() as u64);
-    out.extend_from_slice(&std_req);
-    out
+    out[pos] = 0x22;
+    pos += 1;
+    write_varint_slice(out, &mut pos, std_len as u64);
+    out[pos..pos + std_len].copy_from_slice(&std_req[..std_len]);
+    pos += std_len;
+    pos
+}
+
+/// Encodes `sns_client_request_msg` envelope (42 B for `SetLux`, 39 B for `SetBacklight`).
+pub fn encode_oem_config_request(suid: Suid, cmd: OemConfigCmd) -> Vec<u8> {
+    let mut buf = [0u8; 64];
+    let n = encode_oem_config_request_into(suid, cmd, &mut buf);
+    buf[..n].to_vec()
 }
 
 /// Decodes `sns_client_event_msg` containing one or more `sns_client_event` entries.

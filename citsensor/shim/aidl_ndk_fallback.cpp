@@ -132,7 +132,7 @@ class CitSensorServiceNdk final : public BnCitSensorService {
 }  // namespace
 
 extern "C" int32_t cit_aidl_ndk_fallback_run(void) {
-    ABinderProcess_setThreadPoolMaxThreadCount(5);
+    ABinderProcess_setThreadPoolMaxThreadCount(2);
     ABinderProcess_startThreadPool();
     auto svc = ndk::SharedRefBase::make<CitSensorServiceNdk>();
     const std::string instance = std::string(BnCitSensorService::descriptor) + "/default";

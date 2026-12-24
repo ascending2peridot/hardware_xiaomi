@@ -43,7 +43,7 @@ using android::hardware::sensors::V1_0::SensorType;
 using android::hidl::base::V1_0::IBase;
 
 constexpr int32_t kXiaomiOemAlsSensorType = 33171111;
-constexpr int32_t kSamplingPeriodUs = 20000;  // 50 Hz
+constexpr int32_t kSamplingPeriodUs = 200000;  // 5 Hz (matches stock ~200 ms cadence)
 constexpr uint64_t kBackoffMinMs = 100;
 constexpr uint64_t kBackoffMaxMs = 5000;
 
@@ -62,6 +62,35 @@ class HidlSensorBridge {
         running_ = true;
         worker_ = std::thread([this]() { loop(); });
         return 0;
+    }
+
+    void setEnabled(bool enabled) {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (desired_enabled_ == enabled) {
+            return;
+        }
+        desired_enabled_ = enabled;
+        if (!queue_ || sensor_handle_ < 0) {
+            return;
+        }
+        if (enabled && !sensor_enabled_) {
+            auto ret = queue_->enableSensor(sensor_handle_, kSamplingPeriodUs, 0);
+            if (ret.isOk() && ret == Result::OK) {
+                sensor_enabled_ = true;
+                ALOGI("HIDL sensor enabled (handle=%d period_us=%d)", sensor_handle_,
+                      kSamplingPeriodUs);
+            } else {
+                ALOGW("HIDL enableSensor(handle=%d) failed on screen-on", sensor_handle_);
+            }
+        } else if (!enabled && sensor_enabled_) {
+            auto ret = queue_->disableSensor(sensor_handle_);
+            sensor_enabled_ = false;
+            if (ret.isOk() && ret == Result::OK) {
+                ALOGI("HIDL sensor disabled on screen-off (handle=%d)", sensor_handle_);
+            } else {
+                ALOGW("HIDL disableSensor(handle=%d) failed on screen-off", sensor_handle_);
+            }
+        }
     }
 
     void stop() {
@@ -173,24 +202,29 @@ class HidlSensorBridge {
             return false;
         }
 
-        auto en_ret = queue_->enableSensor(chosen_handle, kSamplingPeriodUs, 0);
-        if (!en_ret.isOk() || en_ret != Result::OK) {
-            ALOGW("HIDL IEventQueue::enableSensor(handle=%d) failed", chosen_handle);
-            disconnectLocked();
-            return false;
+        sensor_handle_ = chosen_handle;
+        sensor_enabled_ = false;
+        if (desired_enabled_) {
+            auto en_ret = queue_->enableSensor(chosen_handle, kSamplingPeriodUs, 0);
+            if (!en_ret.isOk() || en_ret != Result::OK) {
+                ALOGW("HIDL IEventQueue::enableSensor(handle=%d) failed", chosen_handle);
+                disconnectLocked();
+                return false;
+            }
+            sensor_enabled_ = true;
         }
 
-        sensor_handle_ = chosen_handle;
         need_reconnect_ = false;
-        ALOGI("HIDL ISensorManager connected: kind=%s handle=%d period_us=%d", chosen_kind,
-              sensor_handle_, kSamplingPeriodUs);
+        ALOGI("HIDL ISensorManager connected: kind=%s handle=%d period_us=%d enabled=%d",
+              chosen_kind, sensor_handle_, kSamplingPeriodUs, sensor_enabled_ ? 1 : 0);
         return true;
     }
 
     void disconnectLocked() {
-        if (queue_ && sensor_handle_ >= 0) {
+        if (queue_ && sensor_handle_ >= 0 && sensor_enabled_) {
             queue_->disableSensor(sensor_handle_);
         }
+        sensor_enabled_ = false;
         queue_.clear();
         if (manager_ && death_cb_) {
             manager_->unlinkToDeath(death_cb_);
@@ -201,30 +235,39 @@ class HidlSensorBridge {
         sensor_handle_ = -1;
     }
 
+    // Zero idle wakeups: sleeps indefinitely with wait() when connected; uses bounded backoff
+    // wait_for() strictly while reconnect retries are pending.
     void loop() {
         uint64_t backoff_ms = kBackoffMinMs;
         while (!stop_flag_.load()) {
-            bool should_connect = false;
             {
                 std::unique_lock<std::mutex> lock(mu_);
-                cv_.wait_for(lock, std::chrono::milliseconds(backoff_ms), [this]() {
-                    return stop_flag_.load() || need_reconnect_;
-                });
-                if (stop_flag_.load()) break;
-                should_connect = need_reconnect_;
+                if (!need_reconnect_) {
+                    backoff_ms = kBackoffMinMs;
+                    cv_.wait(lock, [this]() {
+                        return stop_flag_.load() || need_reconnect_;
+                    });
+                    if (stop_flag_.load()) break;
+                }
             }
-            if (!should_connect) {
+
+            bool ok = false;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!need_reconnect_) continue;
+                ok = connectLocked();
+            }
+            if (ok) {
                 backoff_ms = kBackoffMinMs;
                 continue;
             }
-            std::lock_guard<std::mutex> lock(mu_);
-            if (connectLocked()) {
-                backoff_ms = kBackoffMinMs;
-            } else {
-                ALOGW("HIDL ISensorManager reconnect failed; next retry in %llu ms",
-                      static_cast<unsigned long long>(backoff_ms));
-                backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
-            }
+
+            ALOGW("HIDL ISensorManager reconnect failed; next retry in %llu ms",
+                  static_cast<unsigned long long>(backoff_ms));
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait_for(lock, std::chrono::milliseconds(backoff_ms),
+                         [this]() { return stop_flag_.load() || !need_reconnect_; });
+            backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
         }
     }
 
@@ -233,6 +276,8 @@ class HidlSensorBridge {
     std::atomic<bool> stop_flag_{false};
     bool running_ = false;
     bool need_reconnect_ = false;
+    bool desired_enabled_ = true;
+    bool sensor_enabled_ = false;
     int32_t sensor_handle_ = -1;
     sp<ISensorManager> manager_;
     sp<IEventQueue> queue_;
@@ -247,6 +292,10 @@ extern "C" {
 
 int32_t cit_hidl_sensors_start(void) {
     return HidlSensorBridge::instance().start();
+}
+
+void cit_hidl_sensors_set_enabled(bool enabled) {
+    HidlSensorBridge::instance().setEnabled(enabled);
 }
 
 void cit_hidl_sensors_stop(void) {
@@ -268,6 +317,10 @@ extern "C" {
 int32_t cit_hidl_sensors_start(void) {
     g_hidl_sensors_active.store(true);
     return 0;
+}
+
+void cit_hidl_sensors_set_enabled(bool enabled) {
+    g_hidl_sensors_active.store(enabled);
 }
 
 void cit_hidl_sensors_stop(void) {

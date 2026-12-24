@@ -2,10 +2,10 @@
 //! Clean-room ALS pipeline: `lowLuxStableFilter`, `updateArray`,
 //! `brightnessSyncCheck`, `getInputData`, and `process` (`v11==5` and `v11!=5`).
 
-use crate::calibrate_lut::calibrate_channels;
+use crate::calibrate_lut::{calibrate_channels, calibrate_channels_2};
 use crate::config::PanelId;
-use crate::model_loader::WhiteModels;
-use crate::white_mlp::eval_white;
+use crate::model_loader::{ActiveWhiteModel, WhiteModels};
+use crate::white_mlp::{eval_active_white, eval_white};
 
 /// Saturation threshold for any raw CWB/sensor channel (`20-residual-neon.md` §6).
 pub const CWB_SATURATION_THRESHOLD: f64 = 16_775_000.0;
@@ -185,15 +185,100 @@ pub fn build_input_data(
     }
 }
 
+/// Event-driven lux reporting gate (no heartbeat): reports on first sample after boot/screen-on,
+/// when the 5% `gate_triggered` condition fires, or when `output_lux` diverges meaningfully from
+/// the last lux sent to ADSP.
+#[inline]
+pub fn should_report_lux(last_reported: f32, new_lux: f32, gate_triggered: bool) -> bool {
+    if !new_lux.is_finite() {
+        return false;
+    }
+    if last_reported < 0.0 || gate_triggered {
+        return true;
+    }
+    let diff = (new_lux - last_reported).abs();
+    let thresh = (0.5f32).max(0.02 * last_reported.abs());
+    diff > thresh
+}
+
+#[inline]
+fn low_lux_stable_filter_inline(buf: &mut [f64; 10], len: &mut usize, x: f64) -> f64 {
+    let n = *len;
+    if n == 0 {
+        buf[0] = x;
+        *len = 1;
+        return x;
+    }
+
+    let mut sum = 0.0f64;
+    for &v in &buf[..n] {
+        sum = sum + v;
+    }
+    let mean = sum / (n as f64);
+
+    let accept = if mean >= 8.0 {
+        mean < 20.0 && (x - mean).abs() <= 8.0
+    } else {
+        (x - mean).abs() <= 10.0
+    };
+
+    if !accept {
+        *len = 0;
+        return x;
+    }
+
+    if n == 10 {
+        buf.copy_within(1..10, 0);
+        buf[9] = x;
+    } else {
+        buf[n] = x;
+        *len = n + 1;
+    }
+
+    let k = if n == 10 { 10 } else { n };
+    let mut out_sum = 0.0f64;
+    for &v in &buf[..k] {
+        out_sum = out_sum + v;
+    }
+    out_sum / (k as f64)
+}
+
+#[inline]
+fn update_array_inline(vals: &mut [f64; 3], cnts: &mut [i32; 3], len: &mut usize, x: f64) {
+    let n = *len;
+    if n < 3 {
+        vals[n] = x;
+        cnts[n] = 0;
+        *len = n + 1;
+        return;
+    }
+    for c in cnts.iter_mut() {
+        *c += 1;
+    }
+    let mut best_idx = 0usize;
+    let mut best_cnt = cnts[0];
+    for i in 1..3 {
+        if cnts[i] > best_cnt {
+            best_cnt = cnts[i];
+            best_idx = i;
+        }
+    }
+    vals[best_idx] = x;
+    cnts[best_idx] = 0;
+}
+
 #[derive(Debug, Clone)]
 pub struct AlsProcessorState {
     pub last_predicted_light: f64,
     pub last_logged_lux: f32,
     pub last_logged_cwb: [f32; 3],
     pub last_reported_lux: f32,
-    pub low_lux_hist: Vec<f64>,
-    pub recent_vals: Vec<f64>,
-    pub recent_cnts: Vec<i32>,
+    low_lux_buf: [f64; 10],
+    low_lux_len: usize,
+    recent_vals: [f64; 3],
+    recent_cnts: [i32; 3],
+    recent_len: usize,
+    cali_row_hint: usize,
     pub has_logged_once: bool,
 }
 
@@ -204,9 +289,12 @@ impl Default for AlsProcessorState {
             last_logged_lux: 0.0,
             last_logged_cwb: [0.0; 3],
             last_reported_lux: -1.0,
-            low_lux_hist: Vec::with_capacity(10),
-            recent_vals: Vec::with_capacity(3),
-            recent_cnts: Vec::with_capacity(3),
+            low_lux_buf: [0.0; 10],
+            low_lux_len: 0,
+            recent_vals: [0.0; 3],
+            recent_cnts: [0; 3],
+            recent_len: 0,
+            cali_row_hint: 1,
             has_logged_once: false,
         }
     }
@@ -215,9 +303,8 @@ impl Default for AlsProcessorState {
 impl AlsProcessorState {
     /// Mirrors `processSubClassData(0)`: clears filter/recent arrays and resets `last_reported_lux` to `-1.0`.
     pub fn reset_subclass_filters(&mut self) {
-        self.recent_vals.clear();
-        self.recent_cnts.clear();
-        self.low_lux_hist.clear();
+        self.recent_len = 0;
+        self.low_lux_len = 0;
         self.last_reported_lux = -1.0;
     }
 }
@@ -233,23 +320,15 @@ pub struct ProcessOutput {
     pub gate_triggered: bool,
 }
 
-/// Executes `process` for `parse_state == 5` (normal path) or `parse_state != 5` (`20` §6).
-#[allow(clippy::too_many_arguments)]
-pub fn process_als(
+#[inline]
+fn finish_process_als(
     state: &mut AlsProcessorState,
-    models: &WhiteModels,
-    panel: PanelId,
     parse_state: i32,
-    rows_a: &[Vec<f64>],
-    rows_b: &[Vec<f64>],
+    cal: [f64; 2],
     coef: &[f64; 7],
     scale: &[f64],
-    model_input: &[f64; 14],
     cwb_rgb: [f64; 3],
 ) -> ProcessOutput {
-    let dbv = model_input[0] as i32;
-    let white = eval_white(models, panel, model_input);
-    let cal = calibrate_channels(rows_a, rows_b, dbv, &white);
     let scale0 = scale.first().copied().unwrap_or(1.0);
 
     let r0 = (cwb_rgb[0] - cal[0]).max(0.0);
@@ -309,16 +388,22 @@ pub fn process_als(
         state.has_logged_once = true;
     }
 
-    let filtered_lux = low_lux_stable_filter(&mut state.low_lux_hist, raw_lux as f64);
-    update_array(&mut state.recent_vals, &mut state.recent_cnts, filtered_lux);
+    let filtered_lux =
+        low_lux_stable_filter_inline(&mut state.low_lux_buf, &mut state.low_lux_len, raw_lux as f64);
+    update_array_inline(
+        &mut state.recent_vals,
+        &mut state.recent_cnts,
+        &mut state.recent_len,
+        filtered_lux,
+    );
 
     // Median-like 3-element selection (matches sorted middle/latest when <3).
-    let output_lux = match state.recent_vals.len() {
+    let output_lux = match state.recent_len {
         0 => filtered_lux as f32,
         1 => state.recent_vals[0] as f32,
         2 => ((state.recent_vals[0] + state.recent_vals[1]) * 0.5) as f32,
         _ => {
-            let mut s = [state.recent_vals[0], state.recent_vals[1], state.recent_vals[2]];
+            let mut s = state.recent_vals;
             s.sort_by(|a, b| a.total_cmp(b));
             s[1] as f32
         }
@@ -328,9 +413,49 @@ pub fn process_als(
         raw_lux,
         filtered_lux,
         output_lux,
-        predicted_calibrated: [cal[0], cal[1]],
+        predicted_calibrated: cal,
         residual_r: r0,
         residual_g: g0,
         gate_triggered,
     }
+}
+
+/// Zero-allocation hotpath `process` using the active panel's transposed MLP weights.
+#[allow(clippy::too_many_arguments)]
+pub fn process_als_active(
+    state: &mut AlsProcessorState,
+    model: &ActiveWhiteModel,
+    parse_state: i32,
+    rows_a: &[Vec<f64>],
+    rows_b: &[Vec<f64>],
+    coef: &[f64; 7],
+    scale: &[f64],
+    model_input: &[f64; 14],
+    cwb_rgb: [f64; 3],
+) -> ProcessOutput {
+    let dbv = model_input[0] as i32;
+    let white = eval_active_white(model, model_input);
+    let cal = calibrate_channels_2(rows_a, rows_b, dbv, white, &mut state.cali_row_hint);
+    finish_process_als(state, parse_state, cal, coef, scale, cwb_rgb)
+}
+
+/// Executes `process` for `parse_state == 5` (normal path) or `parse_state != 5` (`20` §6).
+#[allow(clippy::too_many_arguments)]
+pub fn process_als(
+    state: &mut AlsProcessorState,
+    models: &WhiteModels,
+    panel: PanelId,
+    parse_state: i32,
+    rows_a: &[Vec<f64>],
+    rows_b: &[Vec<f64>],
+    coef: &[f64; 7],
+    scale: &[f64],
+    model_input: &[f64; 14],
+    cwb_rgb: [f64; 3],
+) -> ProcessOutput {
+    let dbv = model_input[0] as i32;
+    let white = eval_white(models, panel, model_input);
+    let cal_vec = calibrate_channels(rows_a, rows_b, dbv, &white);
+    let cal = [cal_vec[0], cal_vec[1]];
+    finish_process_als(state, parse_state, cal, coef, scale, cwb_rgb)
 }

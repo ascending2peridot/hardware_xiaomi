@@ -1,47 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Thread scheduling (`SCHED_FIFO` prio 2 ONLY on `cwb_dump`, `nice 10` on workers)
-//! and end-to-end ALS/CWB/Display/QSH runtime pipeline.
+//! Optimized daemon runtime workers and pipeline engine:
+//! - `DisplayInfo`: event-driven `/dev/mi_display/disp_feature` (`poll(-1)`, 0 wakeups/s in idle)
+//!   with adaptive slow-poll fallback when the char device is unavailable.
+//! - `qsh_io`: coalescing `latest-wins` queue for `SetLux` + prioritized `SetBacklight`, `nice 10`.
+//! - `cwb_dump`: `SCHED_OTHER` (WALT/EAS friendly on SM8635, no RT cluster boost) + request coalescing.
+//! - `PipelineEngine`: active-panel-only transposed MLP, decoupled `RgbParser` lock, screen-off
+//!   short-circuit, and event-driven `set_lux` gate (no periodic heartbeat).
 
 use crate::aidl_service::{CitServiceCore, CwbDumpRequest};
+use crate::disp_feature::{
+    DispFeatureEvent, DispFeatureMonitor, DispFeatureWaker, DEFAULT_DISP_FEATURE_PATH,
+    MI_DISP_PRIMARY,
+};
 use crate::log::{is_verbose, LogThrottle, DEFAULT_TELEMETRY_INTERVAL_NS};
 use crate::ops::CitOps;
 use crate::{cit_debug, cit_info, cit_warn};
 use cit_core::als_pipeline::{
-    build_input_data, process_als, AlsProcessorState, ProcessOutput,
+    build_input_data, process_als_active, should_report_lux, AlsProcessorState, ProcessOutput,
 };
 use cit_core::config::PanelId;
 use cit_core::cwb_tracker::{CwbAcquireError, CwbTracker};
 use cit_core::display_state::{DisplayAction, DisplayStateMachine};
-use cit_core::model_loader::{RgbGeomTables, WhiteModels};
+use cit_core::model_loader::{ActiveWhiteModel, RgbGeomTables, WhiteModels};
 use cit_core::rgb_parse::{RgbParseResult, RgbParser};
 use cit_qsh::transport::{QshTransport, TransportError};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-pub const SCHED_FIFO: i32 = 1;
-pub const CWB_DUMP_FIFO_PRIO: i32 = 2;
 pub const WORKER_NICE_LEVEL: i32 = 10;
-
-#[repr(C)]
-struct SchedParam {
-    sched_priority: i32,
-}
+pub const WORKER_STACK_SIZE: usize = 128 * 1024;
+const QSH_TELEMETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 extern "C" {
-    fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     fn setpriority(which: i32, who: u32, prio: i32) -> i32;
-}
-
-/// Applies `SCHED_FIFO` priority 2 to the calling thread (`cwb_dump` only, `13` D2).
-/// Does NOT pin CPU affinity so kernel EAS retains power control.
-pub fn apply_cwb_rt_priority() -> bool {
-    let param = SchedParam {
-        sched_priority: CWB_DUMP_FIFO_PRIO,
-    };
-    unsafe { sched_setscheduler(0, SCHED_FIFO, &param) == 0 }
 }
 
 /// Applies `nice 10` (`PRIO_PROCESS = 0`) to background worker threads.
@@ -49,27 +43,33 @@ pub fn apply_worker_nice() -> bool {
     unsafe { setpriority(0, 0, WORKER_NICE_LEVEL) == 0 }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum QshCommand {
-    SetLux(f32),
-    SetBacklight(u32),
-    Shutdown,
+#[derive(Debug, Default)]
+struct QshQueueState {
+    /// Always prioritized over `latest_lux`; never dropped by lux bursts.
+    pending_backlight: Option<u32>,
+    /// Coalesced latest-wins lux value (overwrites any stale pending lux).
+    latest_lux: Option<f32>,
+    coalesced_lux_count: u64,
+    shutdown: bool,
 }
 
-/// Dedicated `qsh_io` worker decoupling ALS calculation from ADSP latency / SSR relookup.
+/// Dedicated `qsh_io` worker decoupling ALS calculation from ADSP latency / SSR relookup,
+/// using `latest-wins` coalescing for `SetLux` so stale samples never pile up.
 pub struct QshWorkerHandle {
-    tx: SyncSender<QshCommand>,
+    state: Arc<(Mutex<QshQueueState>, Condvar)>,
     join: Option<JoinHandle<()>>,
 }
 
 impl QshWorkerHandle {
     pub fn spawn<T: QshTransport + 'static>(mut transport: T) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<QshCommand>(32);
+        let state = Arc::new((Mutex::new(QshQueueState::default()), Condvar::new()));
+        let state_bg = Arc::clone(&state);
         let join = thread::Builder::new()
             .name("qsh_io".into())
+            .stack_size(WORKER_STACK_SIZE)
             .spawn(move || {
                 if apply_worker_nice() {
-                    cit_info!("qsh_io: thread started (nice={WORKER_NICE_LEVEL})");
+                    cit_info!("qsh_io: thread started (nice={WORKER_NICE_LEVEL}, coalescing)");
                 } else {
                     cit_warn!("qsh_io: thread started (setpriority nice={WORKER_NICE_LEVEL} failed)");
                 }
@@ -80,14 +80,54 @@ impl QshWorkerHandle {
                 let mut last_err_log: Option<Instant> = None;
                 let mut last_err_logged_count: u64 = 0;
 
-                while let Ok(cmd) = rx.recv() {
+                let (mu, cv) = &*state_bg;
+                loop {
+                    enum NextCmd {
+                        Backlight(u32),
+                        Lux(f32),
+                        Shutdown,
+                    }
+
+                    let cmd = {
+                        let mut guard = mu.lock().unwrap();
+                        while guard.pending_backlight.is_none()
+                            && guard.latest_lux.is_none()
+                            && !guard.shutdown
+                        {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        if let Some(bl) = guard.pending_backlight.take() {
+                            NextCmd::Backlight(bl)
+                        } else if let Some(lux) = guard.latest_lux.take() {
+                            NextCmd::Lux(lux)
+                        } else {
+                            NextCmd::Shutdown
+                        }
+                    };
+
                     match cmd {
-                        QshCommand::SetLux(lux) => match transport.set_lux(lux) {
+                        NextCmd::Backlight(bl_state) => match transport.set_backlight(bl_state) {
+                            Ok(ack) => {
+                                let ep = transport.transport_info().unwrap_or_default();
+                                cit_info!(
+                                    "qsh_io: set_backlight({bl_state}) ACK txn={} report_id={} status={} {ep}",
+                                    ack.txn_id,
+                                    ack.report_id,
+                                    ack.event.status
+                                );
+                            }
+                            Err(e) => {
+                                let ep = transport.transport_info().unwrap_or_default();
+                                cit_warn!("qsh_io: set_backlight({bl_state}) error: {e} {ep}");
+                            }
+                        },
+                        NextCmd::Lux(lux) => match transport.set_lux(lux) {
                             Ok(ack) => {
                                 lux_ok_count += 1;
                                 let now = Instant::now();
                                 let should_log = is_verbose()
-                                    || last_lux_log.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(5));
+                                    || last_lux_log
+                                        .map_or(true, |t| now.duration_since(t) >= QSH_TELEMETRY_INTERVAL);
                                 if should_log {
                                     let delta = lux_ok_count - last_lux_logged_count;
                                     let ep = transport.transport_info().unwrap_or_default();
@@ -105,7 +145,8 @@ impl QshWorkerHandle {
                                 lux_err_count += 1;
                                 let now = Instant::now();
                                 let should_log = is_verbose()
-                                    || last_err_log.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(5));
+                                    || last_err_log
+                                        .map_or(true, |t| now.duration_since(t) >= QSH_TELEMETRY_INTERVAL);
                                 if should_log {
                                     let delta = lux_err_count - last_err_logged_count;
                                     let ep = transport.transport_info().unwrap_or_default();
@@ -117,44 +158,55 @@ impl QshWorkerHandle {
                                 }
                             }
                         },
-                        QshCommand::SetBacklight(state) => match transport.set_backlight(state) {
-                            Ok(ack) => {
-                                let ep = transport.transport_info().unwrap_or_default();
-                                cit_info!(
-                                    "qsh_io: set_backlight({state}) ACK txn={} report_id={} status={} {ep}",
-                                    ack.txn_id,
-                                    ack.report_id,
-                                    ack.event.status
-                                );
-                            }
-                            Err(e) => {
-                                let ep = transport.transport_info().unwrap_or_default();
-                                cit_warn!("qsh_io: set_backlight({state}) error: {e} {ep}");
-                            }
-                        },
-                        QshCommand::Shutdown => break,
+                        NextCmd::Shutdown => break,
                     }
                 }
             })
             .expect("spawn qsh_io thread");
         Self {
-            tx,
+            state,
             join: Some(join),
         }
     }
 
     pub fn send_lux_nonblocking(&self, lux: f32) -> bool {
-        self.tx.try_send(QshCommand::SetLux(lux)).is_ok()
+        let (mu, cv) = &*self.state;
+        let mut guard = mu.lock().unwrap();
+        if guard.shutdown {
+            return false;
+        }
+        if guard.latest_lux.is_some() {
+            guard.coalesced_lux_count += 1;
+        }
+        guard.latest_lux = Some(lux);
+        cv.notify_one();
+        true
     }
 
     pub fn send_backlight_nonblocking(&self, state: u32) -> bool {
-        self.tx.try_send(QshCommand::SetBacklight(state)).is_ok()
+        let (mu, cv) = &*self.state;
+        let mut guard = mu.lock().unwrap();
+        if guard.shutdown {
+            return false;
+        }
+        guard.pending_backlight = Some(state);
+        if state == 0 {
+            // Drop any pending stale lux when turning the display OFF.
+            guard.latest_lux = None;
+        }
+        cv.notify_one();
+        true
     }
 }
 
 impl Drop for QshWorkerHandle {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(QshCommand::Shutdown);
+        {
+            let (mu, cv) = &*self.state;
+            let mut guard = mu.lock().unwrap();
+            guard.shutdown = true;
+            cv.notify_one();
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -170,15 +222,11 @@ pub trait QshDispatcher: Send + Sync {
 
 impl QshDispatcher for QshWorkerHandle {
     fn dispatch_lux(&self, lux: f32) {
-        if !self.send_lux_nonblocking(lux) {
-            cit_warn!("qsh_io: command queue full, dropped set_lux({lux:.2})");
-        }
+        let _ = self.send_lux_nonblocking(lux);
     }
 
     fn dispatch_backlight(&self, state: u32) {
-        if !self.send_backlight_nonblocking(state) {
-            cit_warn!("qsh_io: command queue full, dropped set_backlight({state})");
-        }
+        let _ = self.send_backlight_nonblocking(state);
     }
 }
 
@@ -191,11 +239,11 @@ impl QshDispatcher for NoopQshDispatcher {
 }
 
 /// Synchronous, host-testable pipeline coordinator combining display state,
-/// Q-04 CWB double-buffer tracker, `RgbParser`, `AlsProcessorState`, and `QshTransport`.
+/// Q-04 CWB 2-slot tracker, decoupled `RgbParser`, `AlsProcessorState`, and active-panel MLP.
 pub struct PipelineEngine {
     pub panel: PanelId,
-    pub models: Arc<WhiteModels>,
-    pub rgb_parser: RgbParser,
+    pub model: Arc<ActiveWhiteModel>,
+    pub rgb_parser: Arc<Mutex<RgbParser>>,
     pub display: DisplayStateMachine,
     pub cwb: CwbTracker,
     pub als: AlsProcessorState,
@@ -204,10 +252,30 @@ pub struct PipelineEngine {
 }
 
 impl PipelineEngine {
-    pub fn new(
+    /// Constructs a `PipelineEngine` using an already-built `ActiveWhiteModel` and `RgbParser`.
+    pub fn new_with_parser(
+        panel: PanelId,
+        model: Arc<ActiveWhiteModel>,
+        rgb_parser: Arc<Mutex<RgbParser>>,
+        cwb_handles: &[u64],
+    ) -> Self {
+        Self {
+            panel,
+            model,
+            rgb_parser,
+            display: DisplayStateMachine::default(),
+            cwb: CwbTracker::new(cwb_handles),
+            als: AlsProcessorState::default(),
+            last_rgb: None,
+            last_cwb_brightness: 0,
+        }
+    }
+
+    /// Constructs a `PipelineEngine` from an `ActiveWhiteModel` + `RgbGeomTables`.
+    pub fn new_active(
         panel: PanelId,
         service: &CitServiceCore,
-        models: Arc<WhiteModels>,
+        model: Arc<ActiveWhiteModel>,
         geom: &RgbGeomTables,
         cwb_handles: &[u64],
     ) -> Result<Self, &'static str> {
@@ -216,17 +284,20 @@ impl PipelineEngine {
             PanelId::PanelB => &geom.panel_b,
             PanelId::PanelA => &geom.panel_a,
         };
-        let rgb_parser = RgbParser::new(&snap.config.cwb_info, rings, 2047)?;
-        Ok(Self {
-            panel,
-            models,
-            rgb_parser,
-            display: DisplayStateMachine::default(),
-            cwb: CwbTracker::new(cwb_handles),
-            als: AlsProcessorState::default(),
-            last_rgb: None,
-            last_cwb_brightness: 0,
-        })
+        let rgb_parser = Arc::new(Mutex::new(RgbParser::new(&snap.config.cwb_info, rings, 2047)?));
+        Ok(Self::new_with_parser(panel, model, rgb_parser, cwb_handles))
+    }
+
+    /// Backwards-compatible constructor converting a 2-panel `WhiteModels` bundle into `ActiveWhiteModel`.
+    pub fn new(
+        panel: PanelId,
+        service: &CitServiceCore,
+        models: Arc<WhiteModels>,
+        geom: &RgbGeomTables,
+        cwb_handles: &[u64],
+    ) -> Result<Self, &'static str> {
+        let active = Arc::new((*models).clone().into_active(panel));
+        Self::new_active(panel, service, active, geom, cwb_handles)
     }
 
     fn apply_local_display_action(&mut self, act: DisplayAction, ops: &dyn CitOps) {
@@ -235,12 +306,17 @@ impl PipelineEngine {
                 ops.set_cwb_trigger_enabled(enabled);
                 if !enabled {
                     self.cwb.set_display_power(false);
+                    ops.set_hidl_sensor_enabled(false);
+                    ops.on_display_power_changed(false);
                 }
             }
             DisplayAction::ClearCwbAndDropPostScreenOn { .. } => {
                 self.last_rgb = None;
+                self.als.reset_subclass_filters();
+                ops.on_display_power_changed(true);
                 self.cwb.set_display_power(true);
                 ops.set_cwb_trigger_enabled(true);
+                ops.set_hidl_sensor_enabled(true);
             }
             DisplayAction::SendBacklightOem { .. } => {}
             DisplayAction::ResetSubClassFilters => {
@@ -345,6 +421,68 @@ impl PipelineEngine {
         }
     }
 
+    /// Phase 1 of lock-decoupled CWB completion: marks `InFlight -> Ready` and returns
+    /// `(slot_idx, effective_brightness, parser_handle)` so RGB parsing runs without holding
+    /// the main `PipelineEngine` mutex.
+    pub fn begin_cwb_done(
+        &mut self,
+        handle_id: u64,
+        ops: &dyn CitOps,
+    ) -> Result<(usize, i32, Arc<Mutex<RgbParser>>), &'static str> {
+        let slot = self
+            .cwb
+            .on_cwb_done(handle_id)
+            .ok_or("unknown or non-inflight CWB handle")?;
+        let br = self.effective_brightness(ops);
+        Ok((slot, br, Arc::clone(&self.rgb_parser)))
+    }
+
+    /// Phase 2 of lock-decoupled CWB completion: releases `Ready -> Idle` and caches parsed RGB.
+    pub fn finish_cwb_done(
+        &mut self,
+        slot: usize,
+        parsed: Result<RgbParseResult, &'static str>,
+    ) -> Result<RgbParseResult, &'static str> {
+        let _ = self.cwb.release_after_parse(slot);
+        let res = parsed?;
+        self.last_rgb = Some(res.clone());
+        Ok(res)
+    }
+
+    /// Handles `NotifyCWBBufferDone` for either a full-panel frame (`origin = (0, 0)`) or
+    /// an aligned cropped ROI buffer (`origin = (x0, y0)`, e.g. 150x128 with Gralloc stride).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_cwb_buffer_done_origin(
+        &mut self,
+        handle_id: u64,
+        brightness: i32,
+        timestamp_ns: u64,
+        frame_rgb: &[u8],
+        origin_x: usize,
+        origin_y: usize,
+        width: usize,
+        height: usize,
+        stride_pixels: usize,
+        channels: usize,
+    ) -> Result<RgbParseResult, &'static str> {
+        let slot = self
+            .cwb
+            .on_cwb_done(handle_id)
+            .ok_or("unknown or non-inflight CWB handle")?;
+        let parsed = self.rgb_parser.lock().unwrap().parse_frame_origin_state5(
+            brightness,
+            timestamp_ns,
+            frame_rgb,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            stride_pixels,
+            channels,
+        );
+        self.finish_cwb_done(slot, parsed)
+    }
+
     /// Handles `NotifyCWBBufferDone` on a full-width frame (or top strip of width `width` >= `x0+roi_w`):
     /// parses ROI zero-copy, releases slot back to `Idle`, and caches latest quadrant RGB averages.
     pub fn on_cwb_buffer_done_frame(
@@ -357,22 +495,18 @@ impl PipelineEngine {
         height: usize,
         channels: usize,
     ) -> Result<RgbParseResult, &'static str> {
-        let slot = self
-            .cwb
-            .on_cwb_done(handle_id)
-            .ok_or("unknown or non-inflight CWB handle")?;
-        let parsed = self.rgb_parser.parse_frame_state5(
+        self.on_cwb_buffer_done_origin(
+            handle_id,
             brightness,
             timestamp_ns,
             frame_rgb,
+            0,
+            0,
             width,
             height,
+            width,
             channels,
-        );
-        let _ = self.cwb.release_after_parse(slot);
-        let res = parsed?;
-        self.last_rgb = Some(res.clone());
-        Ok(res)
+        )
     }
 
     /// Handles `NotifyCWBBufferDone`: parses ROI zero-copy, releases slot back to `Idle`,
@@ -390,11 +524,10 @@ impl PipelineEngine {
             .ok_or("unknown or non-inflight CWB handle")?;
         let parsed = self
             .rgb_parser
+            .lock()
+            .unwrap()
             .parse_roi_state5(brightness, timestamp_ns, roi_rgb, 3);
-        let _ = self.cwb.release_after_parse(slot);
-        let res = parsed?;
-        self.last_rgb = Some(res.clone());
-        Ok(res)
+        self.finish_cwb_done(slot, parsed)
     }
 
     fn compute_als_output(
@@ -403,7 +536,10 @@ impl PipelineEngine {
         br51: i32,
         br_clone: i32,
         raw_sensor_f32: [f32; 4],
-    ) -> Option<ProcessOutput> {
+    ) -> Option<(ProcessOutput, bool)> {
+        if self.display.power_state == 0 {
+            return None;
+        }
         let rgb = self.last_rgb.as_ref()?;
         let snap = service.snapshot();
         let cali = snap.cali.as_ref()?;
@@ -419,10 +555,9 @@ impl PipelineEngine {
             input.sensor_channels[1],
             input.sensor_channels[2],
         ];
-        let out = process_als(
+        let out = process_als_active(
             &mut self.als,
-            &self.models,
-            self.panel,
+            &self.model,
             5,
             &cali.cali_rows_a,
             &snap.config.ori_rows_b,
@@ -431,11 +566,19 @@ impl PipelineEngine {
             &input.model_input,
             cwb_rgb,
         );
-        self.als.last_reported_lux = out.output_lux;
-        Some(out)
+        let send_lux = should_report_lux(
+            self.als.last_reported_lux,
+            out.output_lux,
+            out.gate_triggered,
+        );
+        if send_lux {
+            self.als.last_reported_lux = out.output_lux;
+        }
+        Some((out, send_lux))
     }
 
-    /// Executes ALS calculation synchronously and forwards final lux via `QshTransport`.
+    /// Executes ALS calculation synchronously and forwards final lux via `QshTransport`
+    /// only when the event-driven change gate fires (no heartbeat).
     pub fn on_sensor_sample(
         &mut self,
         service: &CitServiceCore,
@@ -444,14 +587,19 @@ impl PipelineEngine {
         raw_sensor_f32: [f32; 4],
         qsh: &mut dyn QshTransport,
     ) -> Result<Option<ProcessOutput>, TransportError> {
-        let Some(out) = self.compute_als_output(service, br51, br_clone, raw_sensor_f32) else {
+        let Some((out, send_lux)) =
+            self.compute_als_output(service, br51, br_clone, raw_sensor_f32)
+        else {
             return Ok(None);
         };
-        let _ = qsh.set_lux(out.output_lux)?;
+        if send_lux {
+            let _ = qsh.set_lux(out.output_lux)?;
+        }
         Ok(Some(out))
     }
 
-    /// Executes ALS calculation and forwards final lux non-blockingly via `QshDispatcher`.
+    /// Executes ALS calculation and forwards final lux non-blockingly via `QshDispatcher`
+    /// only when the event-driven change gate fires (no heartbeat).
     pub fn on_sensor_sample_async(
         &mut self,
         service: &CitServiceCore,
@@ -460,15 +608,18 @@ impl PipelineEngine {
         raw_sensor_f32: [f32; 4],
         qsh: &dyn QshDispatcher,
     ) -> Option<ProcessOutput> {
-        let out = self.compute_als_output(service, br51, br_clone, raw_sensor_f32)?;
-        qsh.dispatch_lux(out.output_lux);
+        let (out, send_lux) =
+            self.compute_als_output(service, br51, br_clone, raw_sensor_f32)?;
+        if send_lux {
+            qsh.dispatch_lux(out.output_lux);
+        }
         Some(out)
     }
 }
 
-/// Spawns the `cwb_dump` worker thread (`SCHED_FIFO` prio 2) sharing the unified `PipelineEngine`
-/// (`CwbTracker` + `DisplayStateMachine`). Releases the mutex before calling `submit_cwb_buffer`
-/// so synchronous `NotifyCWBBufferDone` callbacks cannot deadlock.
+/// Spawns the `cwb_dump` worker thread (`SCHED_OTHER` normal priority so WALT/EAS keeps it on
+/// Silver efficiency cores instead of RT-boosting Gold/Prime cores), coalescing queued bursts
+/// and releasing the pipeline mutex before calling `submit_cwb_buffer`.
 pub fn spawn_cwb_dump_worker(
     rx: Receiver<CwbDumpRequest>,
     pipeline: Arc<Mutex<PipelineEngine>>,
@@ -476,21 +627,24 @@ pub fn spawn_cwb_dump_worker(
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("cwb_dump".into())
+        .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
-            if apply_cwb_rt_priority() {
-                cit_info!("cwb_dump: thread started (SCHED_FIFO prio={CWB_DUMP_FIFO_PRIO})");
-            } else {
-                cit_warn!(
-                    "cwb_dump: failed setting SCHED_FIFO prio={CWB_DUMP_FIFO_PRIO} (check CAP_SYS_NICE); running normal priority"
-                );
-            }
+            cit_info!("cwb_dump: thread started (SCHED_OTHER, coalescing)");
             let skip_throttle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
             let mut first_submit_logged = false;
 
-            while let Ok(req) = rx.recv() {
+            while let Ok(mut req) = rx.recv() {
                 let acquired = {
                     let mut eng = pipeline.lock().unwrap();
-                    eng.acquire_cwb_slot(req, ops.as_ref())
+                    if eng.display.should_drop_cwb_frame() {
+                        Ok(None)
+                    } else {
+                        // Coalesce any burst of queued triggerCwbDump requests into the latest one.
+                        while let Ok(newer) = rx.try_recv() {
+                            req = newer;
+                        }
+                        eng.acquire_cwb_slot(req, ops.as_ref())
+                    }
                 };
                 match acquired {
                     Ok(Some((slot, hid))) => {
@@ -530,61 +684,187 @@ pub fn spawn_cwb_dump_worker(
         .expect("spawn cwb_dump thread")
 }
 
-/// Spawns the `DisplayInfo` background sysfs monitor thread (`nice 10`) mirroring stock `sub_ac89c`:
-/// observes panel backlight and `flatmode_check` transitions and feeds them into `PipelineEngine`.
+/// Handle for the `DisplayInfo` thread supporting clean wakeup of the blocking `poll(-1)` loop.
+pub struct DisplayInfoHandle {
+    stop: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<DispFeatureWaker>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl DisplayInfoHandle {
+    pub fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(w) = self.waker.lock().unwrap().as_ref() {
+            w.wake();
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for DisplayInfoHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Spawns the `DisplayInfo` background monitor (`nice 10`, stack 128 KB):
+/// - Primary path: event-driven `/dev/mi_display/disp_feature` (`poll(-1)` = 0 wakeups/s in idle).
+/// - Fallback path (host/missing node): adaptive slow sysfs poll (200 ms ON / 1000 ms OFF).
 pub fn spawn_display_info_worker(
     pipeline: Arc<Mutex<PipelineEngine>>,
     ops: Arc<dyn CitOps>,
     qsh: Arc<dyn QshDispatcher>,
     stop: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::Builder::new()
+) -> DisplayInfoHandle {
+    let waker_slot: Arc<Mutex<Option<DispFeatureWaker>>> = Arc::new(Mutex::new(None));
+    let waker_bg = Arc::clone(&waker_slot);
+    let stop_bg = Arc::clone(&stop);
+
+    let join = thread::Builder::new()
         .name("DisplayInfo".into())
+        .stack_size(WORKER_STACK_SIZE)
         .spawn(move || {
             let _ = apply_worker_nice();
-            let init_br = ops.read_backlight();
-            let init_flat = ops.read_flatmode();
-            cit_info!(
-                "DisplayInfo: thread started (nice={WORKER_NICE_LEVEL}, initial backlight={init_br:?}, flatmode={init_flat:?})"
-            );
             let mut last_br: Option<i32> = None;
             let mut last_power: Option<i32> = None;
             let mut last_flat: Option<i32> = None;
 
-            while !stop.load(Ordering::Relaxed) {
+            let apply_power = |power: i32,
+                               br_hint: Option<i32>,
+                               last_power: &mut Option<i32>| {
+                if *last_power != Some(power) {
+                    cit_info!(
+                        "DisplayInfo: power transition {:?} -> {power} (backlight={br_hint:?})",
+                        *last_power
+                    );
+                    let now_ns = ops.monotonic_time_ns();
+                    let info = [-1, -1, -1, -1, 0, power, -1, 0, 0, 0];
+                    let mut eng = pipeline.lock().unwrap();
+                    eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
+                    *last_power = Some(power);
+                }
+            };
+
+            let apply_brightness = |br: i32, last_br: &mut Option<i32>| {
+                if *last_br != Some(br) {
+                    cit_debug!("DisplayInfo: brightness {:?} -> {br}", *last_br);
+                    let now_ns = ops.monotonic_time_ns();
+                    let info = [-1, -1, br, -1, 0, -1, -1, 0, 0, 0];
+                    let mut eng = pipeline.lock().unwrap();
+                    eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
+                    *last_br = Some(br);
+                }
+            };
+
+            let apply_flatmode = |flat: i32, last_flat: &mut Option<i32>| {
+                if *last_flat != Some(flat) {
+                    cit_info!("DisplayInfo: flatmode {:?} -> {flat}", *last_flat);
+                    let now_ns = ops.monotonic_time_ns();
+                    let info = [-1, -1, -1, -1, 0, -1, flat, 0, 0, 0];
+                    let mut eng = pipeline.lock().unwrap();
+                    eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
+                    *last_flat = Some(flat);
+                }
+            };
+
+            // Open event-driven `/dev/mi_display/disp_feature` BEFORE seeding initial sysfs state
+            // so no transition between sysfs read and poll() can be missed.
+            let monitor = match DispFeatureMonitor::open(DEFAULT_DISP_FEATURE_PATH, MI_DISP_PRIMARY)
+            {
+                Ok(mon) => {
+                    *waker_bg.lock().unwrap() = Some(mon.waker());
+                    cit_info!(
+                        "DisplayInfo: event-driven {DEFAULT_DISP_FEATURE_PATH} active (nice={WORKER_NICE_LEVEL}, 0 idle wakeups)"
+                    );
+                    Some(mon)
+                }
+                Err(e) => {
+                    cit_warn!(
+                        "DisplayInfo: {DEFAULT_DISP_FEATURE_PATH} unavailable ({e}); using adaptive slow sysfs fallback"
+                    );
+                    None
+                }
+            };
+
+            // Seed initial display state once from sysfs.
+            let init_br = ops.read_backlight();
+            let init_flat = ops.read_flatmode();
+            cit_info!(
+                "DisplayInfo: initial state backlight={init_br:?} flatmode={init_flat:?}"
+            );
+            if let Some(br) = init_br {
+                let power = if br > 0 { 1 } else { 0 };
+                if power == 0 {
+                    // Started while display is already OFF: ensure HIDL sensor & Gralloc are idle.
+                    ops.set_cwb_trigger_enabled(false);
+                    ops.set_hidl_sensor_enabled(false);
+                    ops.on_display_power_changed(false);
+                    pipeline.lock().unwrap().cwb.set_display_power(false);
+                    qsh.dispatch_backlight(0);
+                    last_power = Some(0);
+                } else {
+                    apply_power(1, Some(br), &mut last_power);
+                }
+                apply_brightness(br, &mut last_br);
+            }
+            if let Some(flat) = init_flat {
+                apply_flatmode(flat, &mut last_flat);
+            }
+
+            if let Some(mon) = monitor {
+                let mut buf = [0u8; 1024];
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match mon.wait_and_dispatch(&mut buf, |ev| match ev {
+                        DispFeatureEvent::Power(p) => {
+                            apply_power(p, last_br, &mut last_power);
+                        }
+                        DispFeatureEvent::Brightness(br) => {
+                            let inferred_power = if br > 0 { 1 } else { 0 };
+                            if last_power != Some(inferred_power) {
+                                apply_power(inferred_power, Some(br), &mut last_power);
+                            }
+                            apply_brightness(br, &mut last_br);
+                        }
+                        DispFeatureEvent::BrightnessClone(_) => {}
+                        DispFeatureEvent::FlatMode(flat) => {
+                            apply_flatmode(flat, &mut last_flat);
+                        }
+                    }) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            cit_warn!("DisplayInfo: disp_feature poll/read error ({e}); switching to slow fallback");
+                            break;
+                        }
+                    }
+                }
+                *waker_bg.lock().unwrap() = None;
+                if stop_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+
+            // Adaptive slow fallback (200 ms screen-on / 1000 ms screen-off).
+            while !stop_bg.load(Ordering::Relaxed) {
                 if let Some(br) = ops.read_backlight() {
                     let power = if br > 0 { 1 } else { 0 };
-                    let now_ns = ops.monotonic_time_ns();
-                    if last_power != Some(power) {
-                        cit_info!(
-                            "DisplayInfo: power transition {:?} -> {power} (backlight={br})",
-                            last_power
-                        );
-                        let info = [-1, -1, -1, -1, 0, power, -1, 0, 0, 0];
-                        let mut eng = pipeline.lock().unwrap();
-                        eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
-                        last_power = Some(power);
-                    }
-                    if last_br != Some(br) {
-                        cit_debug!("DisplayInfo: brightness {:?} -> {br}", last_br);
-                        let info = [-1, -1, br, -1, 0, -1, -1, 0, 0, 0];
-                        let mut eng = pipeline.lock().unwrap();
-                        eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
-                        last_br = Some(br);
-                    }
+                    apply_power(power, Some(br), &mut last_power);
+                    apply_brightness(br, &mut last_br);
                 }
                 if let Some(flat) = ops.read_flatmode() {
-                    if last_flat != Some(flat) {
-                        cit_info!("DisplayInfo: flatmode {:?} -> {flat}", last_flat);
-                        let now_ns = ops.monotonic_time_ns();
-                        let info = [-1, -1, -1, -1, 0, -1, flat, 0, 0, 0];
-                        let mut eng = pipeline.lock().unwrap();
-                        eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
-                        last_flat = Some(flat);
-                    }
+                    apply_flatmode(flat, &mut last_flat);
                 }
-                thread::sleep(Duration::from_millis(50));
+                let sleep_ms = if last_power == Some(1) { 200 } else { 1000 };
+                thread::sleep(Duration::from_millis(sleep_ms));
             }
         })
-        .expect("spawn DisplayInfo thread")
+        .expect("spawn DisplayInfo thread");
+
+    DisplayInfoHandle {
+        stop,
+        waker: waker_slot,
+        join: Some(join),
+    }
 }

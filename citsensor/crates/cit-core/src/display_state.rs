@@ -2,14 +2,7 @@
 //! Clean-room `displayInfoCallback` state machine (`20-residual-neon.md` §4,
 //! validated against `37-frida-display-info.json`, `62`, and `63`).
 
-use std::collections::VecDeque;
-
-const MAX_DISPLAY_QUEUE: usize = 60;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DisplayQueueEntry {
-    pub words: [u64; 5],
-}
+pub const POST_SCREEN_ON_DROP_NS: u64 = 250_000_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayAction {
@@ -17,7 +10,7 @@ pub enum DisplayAction {
     SetTriggerCwb(bool),
     /// Clear pending CWB samples and drop initial frame/sensor samples after `0 -> 1`.
     ClearCwbAndDropPostScreenOn { screen_on_ns: u64 },
-    /// Send QSH `set_backlight` (cmd 5) OEM notification.
+    /// Send QSH `set_backlight` (cmd 5) OEM notification on both `0 -> 1` and `1 -> 0`.
     SendBacklightOem { sensor_type: i32, power_state: i32 },
     /// Reset subclass filters (`processSubClassData(0)`): clear `updateArray`, `lowLuxStableFilter`, set `last_reported_lux = -1.0`.
     ResetSubClassFilters,
@@ -25,7 +18,6 @@ pub enum DisplayAction {
 
 #[derive(Debug, Clone)]
 pub struct DisplayStateMachine {
-    pub queue: VecDeque<DisplayQueueEntry>,
     pub last_info0: i32,      // +0x504
     pub power_state: i32,     // +0x508
     pub current_br: i32,      // +0x530
@@ -39,7 +31,6 @@ pub struct DisplayStateMachine {
 impl Default for DisplayStateMachine {
     fn default() -> Self {
         Self {
-            queue: VecDeque::with_capacity(MAX_DISPLAY_QUEUE + 1),
             last_info0: 0,
             power_state: 0,
             current_br: 0,
@@ -53,26 +44,11 @@ impl Default for DisplayStateMachine {
 }
 
 impl DisplayStateMachine {
-    fn push_queue(&mut self, entry: DisplayQueueEntry) {
-        if self.queue.len() > MAX_DISPLAY_QUEUE {
-            self.queue.pop_front();
-        }
-        self.queue.push_back(entry);
-    }
-
     /// Processes a 10-int `displayInfoCallback(info)` event and returns side-effect actions.
     pub fn on_display_info(&mut self, info: &[i32; 10], now_ns: u64) -> Vec<DisplayAction> {
-        let mut actions = Vec::new();
+        let mut actions = Vec::with_capacity(2);
 
         if info[0] != -1 {
-            // Pack pairs of i32 into 5 u64 words matching queue entry layout.
-            let mut words = [0u64; 5];
-            for i in 0..5 {
-                let lo = info[i * 2] as u32 as u64;
-                let hi = info[i * 2 + 1] as u32 as u64;
-                words[i] = lo | (hi << 32);
-            }
-            self.push_queue(DisplayQueueEntry { words });
             if info[0] != 0 && self.last_info0 == 0 {
                 actions.push(DisplayAction::ResetSubClassFilters);
             }
@@ -84,9 +60,7 @@ impl DisplayStateMachine {
         if info[2] != -1 {
             self.current_br = info[2];
         } else if info[3] == 1 {
-            self.push_queue(DisplayQueueEntry {
-                words: [self.max_brightness as u32 as u64, 0, 0, 0, 0],
-            });
+            // Snapshot request (no-op in clean-room; brightness is tracked directly).
         } else if info[5] != -1 {
             let new_power = info[5];
             if new_power != self.power_state {
@@ -100,12 +74,15 @@ impl DisplayStateMachine {
                     actions.push(DisplayAction::ClearCwbAndDropPostScreenOn {
                         screen_on_ns: now_ns,
                     });
-                    if self.oem_sensor_type > 0 {
-                        actions.push(DisplayAction::SendBacklightOem {
-                            sensor_type: self.oem_sensor_type,
-                            power_state: new_power,
-                        });
-                    }
+                }
+                // Matches stock `35-ghidra-displayInfoCallback.c` L95-170:
+                // send `set_backlight(new_power)` on BOTH `0 -> 1` and `1 -> 0` so ADSP
+                // knows the display is OFF and stops high-rate under-OLED compensation.
+                if self.oem_sensor_type > 0 {
+                    actions.push(DisplayAction::SendBacklightOem {
+                        sensor_type: self.oem_sensor_type,
+                        power_state: new_power,
+                    });
                 }
                 self.power_state = new_power;
             }
@@ -124,5 +101,18 @@ impl DisplayStateMachine {
         } else {
             false
         }
+    }
+
+    /// Drops CWB frames during the 250 ms post-`screen_on` fade-in window (`0xae21c`)
+    /// or while the explicit single-frame drop flag is armed.
+    pub fn should_drop_cwb_frame_at(&mut self, now_ns: u64) -> bool {
+        if self.drop_next_cwb_frame {
+            self.drop_next_cwb_frame = false;
+            return true;
+        }
+        self.power_state == 1
+            && self.screen_on_ns > 0
+            && now_ns >= self.screen_on_ns
+            && now_ns.saturating_sub(self.screen_on_ns) < POST_SCREEN_ON_DROP_NS
     }
 }

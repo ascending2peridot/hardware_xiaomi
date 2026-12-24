@@ -3,10 +3,13 @@
 
 use cit_qsh::mock::MockQrtr;
 use cit_qsh::proto::{
-    decode_oem_config_event, encode_oem_config_request, OemConfigCmd, Suid,
-    OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID,
+    decode_oem_config_event, encode_oem_config_request, encode_oem_config_request_into,
+    OemConfigCmd, Suid, OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID,
 };
-use cit_qsh::qmi::{decode_sns_client_report_ind, decode_sns_client_resp, encode_sns_client_req};
+use cit_qsh::qmi::{
+    decode_sns_client_report_ind, decode_sns_client_resp, encode_sns_client_req,
+    encode_sns_client_req_into, TlvIter,
+};
 use cit_qsh::qrtr::{QrtrAddr, QrtrCtrlPkt, QRTR_TYPE_DEL_SERVER, QRTR_TYPE_NEW_LOOKUP, SNS_CLIENT_SVC_ID};
 use cit_qsh::transport::{QshClient, QshTransport, TransportError};
 use std::time::Duration;
@@ -53,6 +56,21 @@ fn test_wire_bytes_exact_match_92_94_96() {
         q96,
         unhex("00341220002c0001290027000a12099877172cb9df39ef11bd16dd48fc9aa65715000800001a04080110012206120408054801")
     );
+
+    // 5. Zero-allocation stack encoders + TlvIter match byte-for-byte.
+    let mut p_stack = [0u8; 64];
+    let p_len = encode_oem_config_request_into(
+        Suid::PERIDOT_DEFAULT,
+        OemConfigCmd::SetLux(13.839872),
+        &mut p_stack,
+    );
+    assert_eq!(&p_stack[..p_len], p94.as_slice());
+    let mut q_stack = [0u8; 128];
+    let q_len = encode_sns_client_req_into(1, &p_stack[..p_len], &mut q_stack).unwrap();
+    assert_eq!(&q_stack[..q_len], q94.as_slice());
+    let tlvs: Vec<_> = TlvIter::new(&q_stack[7..q_len]).map(Result::unwrap).collect();
+    assert_eq!(tlvs.len(), 1);
+    assert_eq!(tlvs[0].tag, 0x01);
 }
 
 #[test]

@@ -48,16 +48,19 @@ fn current_runtime() -> Option<Arc<DaemonRuntime>> {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct CitBridgeCallbacks {
+    /// Returns `0` on valid parse, `< 0` on geometry/value validation failure (triggers ROI fallback).
     pub on_cwb_done: Option<
         unsafe extern "C" fn(
             handle_id: u64,
             rgb_data: *const u8,
+            origin_x: u32,
+            origin_y: u32,
             width: u32,
             height: u32,
             stride: u32,
             timestamp_ns: u64,
             user_data: *mut c_void,
-        ),
+        ) -> i32,
     >,
     pub on_cwb_error: Option<unsafe extern "C" fn(handle_id: u64, err_code: i32, user_data: *mut c_void)>,
     pub on_display_info:
@@ -78,12 +81,15 @@ pub struct CitBridgeCallbacks {
 #[cfg(android_soong)]
 extern "C" {
     fn cit_bridge_register_callbacks(cbs: *const CitBridgeCallbacks) -> i32;
+    fn cit_bridge_set_roi(x0: u32, y0: u32, width: u32, height: u32);
     fn cit_bridge_init() -> i32;
     fn cit_bridge_get_cwb_handles(out_handles: *mut u64, cap: usize) -> usize;
     fn cit_bridge_submit_cwb(handle_id: u64) -> i32;
     fn cit_bridge_set_cwb_trigger(enabled: bool);
+    fn cit_bridge_on_display_power(screen_on: bool);
     fn cit_bridge_shutdown();
     fn cit_hidl_sensors_start() -> i32;
+    fn cit_hidl_sensors_set_enabled(enabled: bool);
     fn cit_hidl_sensors_stop();
     fn cit_aidl_ndk_fallback_run() -> i32;
 }
@@ -91,11 +97,33 @@ extern "C" {
 /// Builds the callback table forwarding C++ Display/CWB/HIDL events directly into `DaemonRuntime`.
 pub fn bridge_callback_table() -> CitBridgeCallbacks {
     CitBridgeCallbacks {
-        on_cwb_done: Some(cit_rs_on_cwb_done),
+        on_cwb_done: Some(cit_rs_on_cwb_done_ex),
         on_cwb_error: Some(cit_rs_on_cwb_error),
         on_display_info: Some(cit_rs_on_display_info),
         on_sensor_sample: Some(cit_rs_on_sensor_sample),
         user_data: ptr::null_mut(),
+    }
+}
+
+pub fn bridge_set_roi(x0: u32, y0: u32, width: u32, height: u32) {
+    #[cfg(android_soong)]
+    unsafe {
+        cit_bridge_set_roi(x0, y0, width, height);
+    }
+    #[cfg(not(android_soong))]
+    {
+        let _ = (x0, y0, width, height);
+    }
+}
+
+pub fn bridge_on_display_power(screen_on: bool) {
+    #[cfg(android_soong)]
+    unsafe {
+        cit_bridge_on_display_power(screen_on);
+    }
+    #[cfg(not(android_soong))]
+    {
+        let _ = screen_on;
     }
 }
 
@@ -201,6 +229,17 @@ pub fn hidl_sensors_start() -> Result<(), i32> {
     }
 }
 
+pub fn hidl_sensors_set_enabled(enabled: bool) {
+    #[cfg(android_soong)]
+    unsafe {
+        cit_hidl_sensors_set_enabled(enabled);
+    }
+    #[cfg(not(android_soong))]
+    {
+        let _ = enabled;
+    }
+}
+
 pub fn hidl_sensors_stop() {
     #[cfg(android_soong)]
     unsafe {
@@ -230,7 +269,94 @@ pub fn aidl_ndk_run() -> Result<(), i32> {
 // Inbound C callbacks invoked by `display_cwb_bridge.cpp` & `sensor_hidl_bridge.cpp`
 // ---------------------------------------------------------------------------
 
-/// `stride` is pixel stride (`>= width`, standard Android gralloc RGB_888 stride in pixels).
+/// Lock-decoupled CWB completion entry point supporting both full-panel frames (`origin=(0,0)`)
+/// and aligned cropped ROI buffers (`origin=(x0,y0)` with arbitrary Gralloc `stride >= width`).
+/// Returns `0` on valid parse and `< 0` on geometry/value failure so the C++ bridge can fall back
+/// from compact ROI mode to full-panel mode.
+#[no_mangle]
+pub unsafe extern "C" fn cit_rs_on_cwb_done_ex(
+    handle_id: u64,
+    rgb_data: *const u8,
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    timestamp_ns: u64,
+    _user_data: *mut c_void,
+) -> i32 {
+    let Some(rt) = current_runtime() else {
+        return -19;
+    };
+    let row_pixels = stride.max(width) as usize;
+    let w = width as usize;
+    let h = height as usize;
+    let total_bytes = match row_pixels.checked_mul(h).and_then(|px| px.checked_mul(3)) {
+        Some(n) if n > 0 && !rgb_data.is_null() && stride >= width => n,
+        _ => {
+            cit_warn!(
+                "on_cwb_done(handle={handle_id}) invalid buffer ptr/dims ({width}x{height} stride={stride} origin={origin_x},{origin_y})"
+            );
+            let now_ns = rt.ops.monotonic_time_ns();
+            rt.pipeline.lock().unwrap().on_cwb_error(Some(handle_id), now_ns);
+            return ERR_INVAL;
+        }
+    };
+    let frame_rgb = slice::from_raw_parts(rgb_data, total_bytes);
+
+    // Phase 1: briefly lock pipeline to claim Ready slot & brightness, then release lock
+    // so pixel parsing does not block DisplayInfo, cwb_dump, or HIDL sensor callbacks.
+    let (slot, brightness, parser) = {
+        let mut eng = rt.pipeline.lock().unwrap();
+        match eng.begin_cwb_done(handle_id, rt.ops.as_ref()) {
+            Ok(v) => v,
+            Err(e) => {
+                cit_warn!("on_cwb_done(handle={handle_id}) tracker error: {e}");
+                return ERR_INVAL;
+            }
+        }
+    };
+
+    let parsed = parser.lock().unwrap().parse_frame_origin_state5(
+        brightness,
+        timestamp_ns,
+        frame_rgb,
+        origin_x as usize,
+        origin_y as usize,
+        w,
+        h,
+        row_pixels,
+        3,
+    );
+
+    // Phase 2: briefly lock pipeline to release slot back to Idle and publish quadrants.
+    let finished = {
+        let mut eng = rt.pipeline.lock().unwrap();
+        eng.finish_cwb_done(slot, parsed)
+    };
+
+    match finished {
+        Ok(res) => {
+            let now_ns = rt.ops.monotonic_time_ns();
+            if let Some(sup) = CWB_DONE_THROTTLE.check(now_ns) {
+                let q0 = res.quadrants[0];
+                cit_info!(
+                    "CWB parsed OK: handle={handle_id} origin=({origin_x},{origin_y}) {width}x{height} stride={stride} br={brightness} q0_rgb=[{:.2},{:.2},{:.2}] suppressed={sup}",
+                    q0[0],
+                    q0[1],
+                    q0[2]
+                );
+            }
+            0
+        }
+        Err(e) => {
+            cit_warn!("on_cwb_done(handle={handle_id}) parse/validation error: {e}");
+            ERR_INVAL
+        }
+    }
+}
+
+/// Backwards-compatible wrapper (`origin=(0,0)`) for host tests.
 #[no_mangle]
 pub unsafe extern "C" fn cit_rs_on_cwb_done(
     handle_id: u64,
@@ -239,52 +365,19 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done(
     height: u32,
     stride: u32,
     timestamp_ns: u64,
-    _user_data: *mut c_void,
+    user_data: *mut c_void,
 ) {
-    let Some(rt) = current_runtime() else {
-        return;
-    };
-    let row_pixels = (stride.max(width)) as usize;
-    let h = height as usize;
-    let total_bytes = match row_pixels.checked_mul(h).and_then(|px| px.checked_mul(3)) {
-        Some(n) if n > 0 && !rgb_data.is_null() => n,
-        _ => {
-            cit_warn!(
-                "on_cwb_done(handle={handle_id}) invalid buffer ptr/dims ({width}x{height} stride={stride})"
-            );
-            let now_ns = rt.ops.monotonic_time_ns();
-            rt.pipeline.lock().unwrap().on_cwb_error(Some(handle_id), now_ns);
-            return;
-        }
-    };
-    let frame_rgb = slice::from_raw_parts(rgb_data, total_bytes);
-    let mut eng = rt.pipeline.lock().unwrap();
-    let brightness = eng.effective_brightness(rt.ops.as_ref());
-    match eng.on_cwb_buffer_done_frame(
+    let _ = cit_rs_on_cwb_done_ex(
         handle_id,
-        brightness,
+        rgb_data,
+        0,
+        0,
+        width,
+        height,
+        stride,
         timestamp_ns,
-        frame_rgb,
-        row_pixels,
-        h,
-        3,
-    ) {
-        Ok(res) => {
-            let now_ns = rt.ops.monotonic_time_ns();
-            if let Some(sup) = CWB_DONE_THROTTLE.check(now_ns) {
-                let q0 = res.quadrants[0];
-                cit_info!(
-                    "CWB parsed OK: handle={handle_id} {width}x{height} stride={stride} br={brightness} q0_rgb=[{:.2},{:.2},{:.2}] suppressed={sup}",
-                    q0[0],
-                    q0[1],
-                    q0[2]
-                );
-            }
-        }
-        Err(e) => {
-            cit_warn!("on_cwb_done(handle={handle_id}) parse error: {e}");
-        }
-    }
+        user_data,
+    );
 }
 
 #[no_mangle]
@@ -333,10 +426,13 @@ pub unsafe extern "C" fn cit_rs_on_sensor_sample(
         return;
     };
     let mut eng = rt.pipeline.lock().unwrap();
+    if eng.display.power_state == 0 {
+        return;
+    }
     let br = eng.effective_brightness(rt.ops.as_ref());
     let has_cwb = eng.last_rgb.is_some();
-    let has_cali = rt.service.snapshot().cali.is_some();
     if !FIRST_SENSOR_LOGGED.swap(true, Ordering::Relaxed) {
+        let has_cali = rt.service.snapshot().cali.is_some();
         cit_info!(
             "HIDL first sensor sample: raw=[{ch0:.2},{ch1:.2},{ch2:.2},{ch3:.2}] br={br} has_cwb={has_cwb} has_cali={has_cali}"
         );
@@ -355,6 +451,7 @@ pub unsafe extern "C" fn cit_rs_on_sensor_sample(
         None => {
             let now_ns = rt.ops.monotonic_time_ns();
             if let Some(sup) = ALS_SKIP_THROTTLE.check(now_ns) {
+                let has_cali = rt.service.snapshot().cali.is_some();
                 cit_warn!(
                     "ALS skipped: waiting for prerequisites (has_cwb={has_cwb}, has_cali={has_cali}, suppressed={sup})"
                 );

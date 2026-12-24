@@ -5,6 +5,74 @@
 /// Exact guard constant observed in `20-residual-neon.md` §5 (`0x1bad8`).
 pub const BV_RATIO_EPS: f64 = 1.0000000116860974e-7;
 
+/// Zero-allocation 2-channel calibration with O(1) cached bracket hint (0-ULP identical).
+#[inline]
+pub fn calibrate_channels_2(
+    rows_a: &[Vec<f64>],
+    rows_b: &[Vec<f64>],
+    dbv: i32,
+    input: [f64; 2],
+    hint: &mut usize,
+) -> [f64; 2] {
+    let n = rows_a.len();
+    if n <= 1 || rows_b.len() < n {
+        return input;
+    }
+
+    let br = dbv as f64;
+    let interp_at = |i: usize| -> [f64; 2] {
+        let ra0 = &rows_a[i - 1];
+        let ra1 = &rows_a[i];
+        let rb0 = &rows_b[i - 1];
+        let rb1 = &rows_b[i];
+        let b0 = ra0[0] as i32;
+        let b1 = ra1[0] as i32;
+        let num = (dbv - b0) as f64;
+        let den = (b1 - b0) as f64;
+        let mut out = [0.0f64; 2];
+        for j in 0..2 {
+            let bv = rb0[j + 1] + ((rb1[j + 1] - rb0[j + 1]) * num) / den;
+            let av = ra0[j + 1] + ((ra1[j + 1] - ra0[j + 1]) * num) / den;
+            let ratio = if bv.abs() > BV_RATIO_EPS {
+                av / bv
+            } else {
+                1.0
+            };
+            out[j] = ratio * input[j];
+        }
+        out
+    };
+
+    // Fast path: brightness rarely changes between consecutive samples.
+    let h = *hint;
+    if h >= 1 && h < n && rows_a[h - 1][0] < br && br <= rows_a[h][0] {
+        return interp_at(h);
+    }
+
+    for i in 1..n {
+        if rows_a[i - 1][0] < br && br <= rows_a[i][0] {
+            *hint = i;
+            return interp_at(i);
+        }
+    }
+
+    // Fallback: last calibration row.
+    let last_a = &rows_a[n - 1];
+    let last_b = &rows_b[n - 1];
+    let mut out = [0.0f64; 2];
+    for j in 0..2 {
+        let av = last_a[j + 1];
+        let bv = last_b[j + 1];
+        let ratio = if bv.abs() > BV_RATIO_EPS {
+            av / bv
+        } else {
+            1.0
+        };
+        out[j] = ratio * input[j];
+    }
+    out
+}
+
 /// Calibrates predicted channel vector `input` at display brightness `dbv`.
 pub fn calibrate_channels(
     rows_a: &[Vec<f64>],

@@ -14,6 +14,10 @@ rust_library_rlib {
     edition: "2021",
     device_specific: true,
     host_supported: true,
+    flags: [
+        "-C",
+        "opt-level=3",
+    ],
 }
 
 rust_library_rlib {
@@ -23,6 +27,10 @@ rust_library_rlib {
     edition: "2021",
     device_specific: true,
     host_supported: true,
+    flags: [
+        "-C",
+        "opt-level=s",
+    ],
 }
 
 rust_library_rlib {
@@ -32,6 +40,10 @@ rust_library_rlib {
     edition: "2021",
     device_specific: true,
     host_supported: true,
+    flags: [
+        "-C",
+        "opt-level=s",
+    ],
     rustlibs: [
         "libcit_core",
         "libcit_qsh",
@@ -73,6 +85,7 @@ cc_library_static {
         "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
     ],
     cflags: [
+        "-O2",
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -94,6 +107,10 @@ rust_binary {
     device_specific: true,
     relative_install_path: "hw",
     cfgs: ["android_soong"],
+    flags: [
+        "-C",
+        "opt-level=s",
+    ],
     rustlibs: [
         "libcit_core",
         "libcit_qsh",

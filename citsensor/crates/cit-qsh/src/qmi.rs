@@ -78,30 +78,53 @@ pub fn parse_header(buf: &[u8]) -> Result<(QmiHeader, &[u8]), QmiError> {
     Ok((hdr, &buf[QMI_HEADER_LEN..expected_total]))
 }
 
-pub fn iter_tlvs<'a>(mut body: &'a [u8]) -> Result<Vec<QmiTlv<'a>>, QmiError> {
-    let mut out = Vec::new();
-    while !body.is_empty() {
-        if body.len() < 3 {
-            return Err(QmiError::Truncated);
-        }
-        let tag = body[0];
-        let len = u16::from_le_bytes([body[1], body[2]]) as usize;
-        body = &body[3..];
-        if body.len() < len {
-            return Err(QmiError::InvalidTlvLength(tag));
-        }
-        out.push(QmiTlv {
-            tag,
-            val: &body[..len],
-        });
-        body = &body[len..];
-    }
-    Ok(out)
+/// Zero-allocation iterator over QMI TLVs inside a validated QMI message body.
+pub struct TlvIter<'a> {
+    rest: &'a [u8],
 }
 
-/// Encodes `SNS_CLIENT_REQ_V01` (`ctl=0x00, msg_id=0x0020`):
-/// TLV `0x01` = `u16(N LE)` + `N` bytes of `sns_client_request_msg`.
-pub fn encode_sns_client_req(txn_id: u16, proto_payload: &[u8]) -> Result<Vec<u8>, QmiError> {
+impl<'a> TlvIter<'a> {
+    #[inline]
+    pub fn new(body: &'a [u8]) -> Self {
+        Self { rest: body }
+    }
+}
+
+impl<'a> Iterator for TlvIter<'a> {
+    type Item = Result<QmiTlv<'a>, QmiError>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        if self.rest.len() < 3 {
+            self.rest = &[];
+            return Some(Err(QmiError::Truncated));
+        }
+        let tag = self.rest[0];
+        let len = u16::from_le_bytes([self.rest[1], self.rest[2]]) as usize;
+        let tail = &self.rest[3..];
+        if tail.len() < len {
+            self.rest = &[];
+            return Some(Err(QmiError::InvalidTlvLength(tag)));
+        }
+        let val = &tail[..len];
+        self.rest = &tail[len..];
+        Some(Ok(QmiTlv { tag, val }))
+    }
+}
+
+pub fn iter_tlvs<'a>(body: &'a [u8]) -> Result<Vec<QmiTlv<'a>>, QmiError> {
+    TlvIter::new(body).collect()
+}
+
+/// Zero-allocation encoder for `SNS_CLIENT_REQ_V01` (`ctl=0x00, msg_id=0x0020`) into a caller buffer.
+pub fn encode_sns_client_req_into(
+    txn_id: u16,
+    proto_payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, QmiError> {
     let proto_len = u16::try_from(proto_payload.len()).map_err(|_| QmiError::PayloadTooLarge)?;
     let tlv_val_len = proto_len
         .checked_add(2)
@@ -109,21 +132,34 @@ pub fn encode_sns_client_req(txn_id: u16, proto_payload: &[u8]) -> Result<Vec<u8
     let msg_len = tlv_val_len
         .checked_add(3)
         .ok_or(QmiError::PayloadTooLarge)?;
+    let total = QMI_HEADER_LEN + (msg_len as usize);
+    if out.len() < total {
+        return Err(QmiError::PayloadTooLarge);
+    }
 
-    let mut out = Vec::with_capacity(QMI_HEADER_LEN + (msg_len as usize));
-    out.push(QMI_CTL_REQ);
-    out.extend_from_slice(&txn_id.to_le_bytes());
-    out.extend_from_slice(&SNS_CLIENT_REQ_MSG_ID.to_le_bytes());
-    out.extend_from_slice(&msg_len.to_le_bytes());
+    out[0] = QMI_CTL_REQ;
+    out[1..3].copy_from_slice(&txn_id.to_le_bytes());
+    out[3..5].copy_from_slice(&SNS_CLIENT_REQ_MSG_ID.to_le_bytes());
+    out[5..7].copy_from_slice(&msg_len.to_le_bytes());
     // TLV 0x01
-    out.push(0x01);
-    out.extend_from_slice(&tlv_val_len.to_le_bytes());
-    out.extend_from_slice(&proto_len.to_le_bytes());
-    out.extend_from_slice(proto_payload);
+    out[7] = 0x01;
+    out[8..10].copy_from_slice(&tlv_val_len.to_le_bytes());
+    out[10..12].copy_from_slice(&proto_len.to_le_bytes());
+    out[12..total].copy_from_slice(proto_payload);
+    Ok(total)
+}
+
+/// Encodes `SNS_CLIENT_REQ_V01` (`ctl=0x00, msg_id=0x0020`):
+/// TLV `0x01` = `u16(N LE)` + `N` bytes of `sns_client_request_msg`.
+pub fn encode_sns_client_req(txn_id: u16, proto_payload: &[u8]) -> Result<Vec<u8>, QmiError> {
+    let total = QMI_HEADER_LEN + 5 + proto_payload.len();
+    let mut out = vec![0u8; total];
+    let n = encode_sns_client_req_into(txn_id, proto_payload, &mut out)?;
+    out.truncate(n);
     Ok(out)
 }
 
-/// Decodes `SNS_CLIENT_RESP_V01` (`ctl=0x02, msg_id=0x0020`).
+/// Decodes `SNS_CLIENT_RESP_V01` (`ctl=0x02, msg_id=0x0020`) with zero heap allocations.
 pub fn decode_sns_client_resp(buf: &[u8]) -> Result<SnsClientResp, QmiError> {
     let (hdr, body) = parse_header(buf)?;
     if hdr.ctl != QMI_CTL_RESP || hdr.msg_id != SNS_CLIENT_REQ_MSG_ID {
@@ -132,12 +168,12 @@ pub fn decode_sns_client_resp(buf: &[u8]) -> Result<SnsClientResp, QmiError> {
             msg_id: hdr.msg_id,
         });
     }
-    let tlvs = iter_tlvs(body)?;
     let mut result: Option<u32> = None;
     let mut report_id: Option<u64> = None;
     let mut extra_status: Option<u32> = None;
 
-    for tlv in tlvs {
+    for tlv in TlvIter::new(body) {
+        let tlv = tlv?;
         match tlv.tag {
             0x02 => {
                 if tlv.val.len() != 4 {
@@ -169,7 +205,7 @@ pub fn decode_sns_client_resp(buf: &[u8]) -> Result<SnsClientResp, QmiError> {
     })
 }
 
-/// Decodes `SNS_CLIENT_REPORT_IND_V01` (`ctl=0x04, msg_id=0x0021`).
+/// Decodes `SNS_CLIENT_REPORT_IND_V01` (`ctl=0x04, msg_id=0x0021`) with zero heap allocations.
 pub fn decode_sns_client_report_ind(buf: &[u8]) -> Result<SnsClientReportInd<'_>, QmiError> {
     let (hdr, body) = parse_header(buf)?;
     if hdr.ctl != QMI_CTL_IND || hdr.msg_id != SNS_CLIENT_REPORT_IND_MSG_ID {
@@ -178,11 +214,11 @@ pub fn decode_sns_client_report_ind(buf: &[u8]) -> Result<SnsClientReportInd<'_>
             msg_id: hdr.msg_id,
         });
     }
-    let tlvs = iter_tlvs(body)?;
     let mut report_id: Option<u64> = None;
     let mut event_msg_bytes: Option<&[u8]> = None;
 
-    for tlv in tlvs {
+    for tlv in TlvIter::new(body) {
+        let tlv = tlv?;
         match tlv.tag {
             0x01 => {
                 if tlv.val.len() != 8 {
