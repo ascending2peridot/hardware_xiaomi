@@ -85,6 +85,8 @@ pub struct QshClient<T: QrtrIo> {
     timeout: Duration,
     rx_buf: [u8; 4096],
     relookup_count: u64,
+    skipped_indications: u64,
+    last_skipped_event_id: Option<u32>,
 }
 
 impl<T: QrtrIo> QshClient<T> {
@@ -97,6 +99,8 @@ impl<T: QrtrIo> QshClient<T> {
             timeout: DEFAULT_OEM_TIMEOUT,
             rx_buf: [0u8; 4096],
             relookup_count: 0,
+            skipped_indications: 0,
+            last_skipped_event_id: None,
         }
     }
 
@@ -191,7 +195,7 @@ impl<T: QrtrIo> QshClient<T> {
 
         let deadline = Instant::now() + self.timeout;
         let mut resp_report_id: Option<u64> = None;
-        let mut pending_event: Option<(u64, OemConfigEvent)> = None;
+        let mut pending_events: Vec<(u64, OemConfigEvent)> = Vec::new();
 
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -231,29 +235,48 @@ impl<T: QrtrIo> QshClient<T> {
                 }
                 let rid = resp.report_id.ok_or(QmiError::MissingTlv(0x10))?;
                 resp_report_id = Some(rid);
-                if let Some((ev_rid, ev)) = pending_event.take() {
-                    if ev_rid == rid {
-                        return Ok(OemAck {
-                            txn_id,
-                            report_id: rid,
-                            event: ev,
-                        });
-                    }
-                }
-            } else if hdr.ctl == QMI_CTL_IND && hdr.msg_id == SNS_CLIENT_REPORT_IND_MSG_ID {
-                let ind = decode_sns_client_report_ind(pkt)?;
-                let ev = decode_oem_config_event(ind.event_msg_bytes)?;
-                if ev.event_msg_id != OEM_CONFIG_EVENT_MSG_ID {
-                    continue;
-                }
-                if resp_report_id == Some(ind.report_id) {
+                if let Some(idx) = pending_events.iter().position(|(ev_rid, _)| *ev_rid == rid) {
+                    let (_, ev) = pending_events.remove(idx);
                     return Ok(OemAck {
                         txn_id,
-                        report_id: ind.report_id,
+                        report_id: rid,
                         event: ev,
                     });
                 }
-                pending_event = Some((ind.report_id, ev));
+            } else if hdr.ctl == QMI_CTL_IND && hdr.msg_id == SNS_CLIENT_REPORT_IND_MSG_ID {
+                let ind = match decode_sns_client_report_ind(pkt) {
+                    Ok(i) => i,
+                    Err(_) => {
+                        self.skipped_indications += 1;
+                        continue;
+                    }
+                };
+                let ev = match decode_oem_config_event(ind.event_msg_bytes) {
+                    Ok(e) => e,
+                    Err(_) => {
+                        self.skipped_indications += 1;
+                        continue;
+                    }
+                };
+                if ev.event_msg_id != OEM_CONFIG_EVENT_MSG_ID {
+                    self.skipped_indications += 1;
+                    self.last_skipped_event_id = Some(ev.event_msg_id);
+                    continue;
+                }
+                if let Some(expected_rid) = resp_report_id {
+                    if ind.report_id == expected_rid {
+                        return Ok(OemAck {
+                            txn_id,
+                            report_id: ind.report_id,
+                            event: ev,
+                        });
+                    }
+                    self.skipped_indications += 1;
+                    continue;
+                }
+                if pending_events.len() < 16 {
+                    pending_events.push((ind.report_id, ev));
+                }
             }
         }
 
@@ -275,6 +298,13 @@ impl<T: QrtrIo> QshTransport for QshClient<T> {
             Some(a) => format!("node={} port={}", a.node, a.port),
             None => "unresolved".to_string(),
         };
-        Some(format!("{ep} relookups={}", self.relookup_count))
+        let skip = match self.last_skipped_event_id {
+            Some(id) => format!(" skipped_ind={} last_skip=0x{:x}", self.skipped_indications, id),
+            None if self.skipped_indications > 0 => {
+                format!(" skipped_ind={}", self.skipped_indications)
+            }
+            None => String::new(),
+        };
+        Some(format!("{ep} relookups={}{skip}", self.relookup_count))
     }
 }

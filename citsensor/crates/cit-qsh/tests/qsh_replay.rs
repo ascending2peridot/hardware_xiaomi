@@ -194,3 +194,41 @@ fn test_malformed_qmi_and_proto_buffers_never_panic() {
     let mut client = QshClient::new(mock, Suid::PERIDOT_DEFAULT).with_timeout(Duration::from_millis(10));
     assert!(matches!(client.set_lux(10.0), Err(TransportError::Timeout)));
 }
+
+#[test]
+fn test_unrelated_indications_and_proto3_default_status_do_not_break_set_lux() {
+    let server = QrtrAddr { node: 5, port: 21 };
+    let mut mock = MockQrtr::default();
+
+    mock.push_rx(
+        QrtrAddr::CTRL,
+        unhex("0400000090010000010000000500000015000000"),
+    );
+    // Unrelated indication (event_msg_id = 0x80 = 128, payload without oem_event.status)
+    // queued on the persistent QRTR socket ahead of our real set_lux response/indication.
+    mock.push_rx(
+        server,
+        unhex("04010021003600010800160000000000000002280026000a12099877172cb9df39ef11bd16dd48fc9aa65712100d800000001101000000000000001a00"),
+    );
+    // Real set_lux response (txn=1, report_id=1104)
+    mock.push_rx(
+        server,
+        unhex("0201002000190002040000000000100800500400000000000011040000000000"),
+    );
+    // Real set_lux 0x801 indication with proto3 default status=0 omitted (payload = 0x10 0x0f -> cmd=15 only)
+    mock.push_rx(
+        server,
+        unhex("040100210038000108005004000000000000022a0028000a12099877172cb9df39ef11bd16dd48fc9aa65712120d0108000011bda4b7930d0000001a02100f"),
+    );
+
+    let mut client = QshClient::new(mock, Suid::PERIDOT_DEFAULT).with_timeout(Duration::from_millis(200));
+    let ack = client.set_lux(4.13).unwrap();
+    assert_eq!(ack.report_id, 1104);
+    assert_eq!(ack.event.event_msg_id, OEM_CONFIG_EVENT_MSG_ID);
+    assert_eq!(ack.event.status, 0);
+    assert_eq!(ack.event.cmd, OEM_CMD_SET_LUX);
+    assert!(client
+        .transport_info()
+        .unwrap()
+        .contains("skipped_ind=1 last_skip=0x80"));
+}

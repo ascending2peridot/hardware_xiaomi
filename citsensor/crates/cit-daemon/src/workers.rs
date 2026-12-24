@@ -76,6 +76,9 @@ impl QshWorkerHandle {
                 let mut lux_ok_count: u64 = 0;
                 let mut last_lux_log: Option<Instant> = None;
                 let mut last_lux_logged_count: u64 = 0;
+                let mut lux_err_count: u64 = 0;
+                let mut last_err_log: Option<Instant> = None;
+                let mut last_err_logged_count: u64 = 0;
 
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
@@ -99,8 +102,19 @@ impl QshWorkerHandle {
                                 }
                             }
                             Err(e) => {
-                                let ep = transport.transport_info().unwrap_or_default();
-                                cit_warn!("qsh_io: set_lux({lux:.2}) error: {e} {ep}");
+                                lux_err_count += 1;
+                                let now = Instant::now();
+                                let should_log = is_verbose()
+                                    || last_err_log.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(5));
+                                if should_log {
+                                    let delta = lux_err_count - last_err_logged_count;
+                                    let ep = transport.transport_info().unwrap_or_default();
+                                    cit_warn!(
+                                        "qsh_io: set_lux({lux:.2}) error: {e} err_total={lux_err_count} (+{delta}) {ep}"
+                                    );
+                                    last_err_log = Some(now);
+                                    last_err_logged_count = lux_err_count;
+                                }
                             }
                         },
                         QshCommand::SetBacklight(state) => match transport.set_backlight(state) {

@@ -181,15 +181,16 @@ pub fn encode_oem_config_request(suid: Suid, cmd: OemConfigCmd) -> Vec<u8> {
     out
 }
 
-/// Decodes `sns_client_event_msg` containing event `0x801` (`sns_physical_sensor_oem_config_event`).
+/// Decodes `sns_client_event_msg` containing one or more `sns_client_event` entries.
+/// Prioritizes any entry with `event_msg_id == 0x0801` (`sns_physical_sensor_oem_config_event`),
+/// tolerating Proto3 default-zero omission of `status`/`cmd`. Non-`0x0801` entries are returned
+/// cleanly with `status = 0, cmd = 0` so the transport loop can skip them without aborting.
 pub fn decode_oem_config_event(buf: &[u8]) -> Result<OemConfigEvent, ProtoError> {
     let mut pos = 0usize;
     let mut suid_low: Option<[u8; 8]> = None;
     let mut suid_high: Option<[u8; 8]> = None;
-    let mut event_msg_id: Option<u32> = None;
-    let mut timestamp: Option<u64> = None;
-    let mut status: Option<u32> = None;
-    let mut cmd: Option<u32> = None;
+    let mut matched_oem: Option<(u32, u64, u32, u32)> = None;
+    let mut fallback_ev: Option<(u32, u64)> = None;
 
     while pos < buf.len() {
         let tag = read_varint(buf, &mut pos)?;
@@ -224,9 +225,12 @@ pub fn decode_oem_config_event(buf: &[u8]) -> Result<OemConfigEvent, ProtoError>
                 }
             }
             (2, 2) => {
-                // sns_client_event_msg_sns_client_event
+                // repeated sns_client_event_msg_sns_client_event
                 let ev = read_bytes(buf, &mut pos)?;
                 let mut ep = 0usize;
+                let mut ev_msg_id: Option<u32> = None;
+                let mut ev_ts: u64 = 0;
+                let mut ev_payload: Option<&[u8]> = None;
                 while ep < ev.len() {
                     let etag = read_varint(ev, &mut ep)?;
                     let ef = (etag >> 3) as u32;
@@ -236,7 +240,7 @@ pub fn decode_oem_config_event(buf: &[u8]) -> Result<OemConfigEvent, ProtoError>
                             if ep + 4 > ev.len() {
                                 return Err(ProtoError::Truncated);
                             }
-                            event_msg_id =
+                            ev_msg_id =
                                 Some(u32::from_le_bytes(ev[ep..ep + 4].try_into().unwrap()));
                             ep += 4;
                         }
@@ -244,25 +248,35 @@ pub fn decode_oem_config_event(buf: &[u8]) -> Result<OemConfigEvent, ProtoError>
                             if ep + 8 > ev.len() {
                                 return Err(ProtoError::Truncated);
                             }
-                            timestamp =
-                                Some(u64::from_le_bytes(ev[ep..ep + 8].try_into().unwrap()));
+                            ev_ts = u64::from_le_bytes(ev[ep..ep + 8].try_into().unwrap());
                             ep += 8;
                         }
                         (3, 2) => {
-                            let pl = read_bytes(ev, &mut ep)?;
+                            ev_payload = Some(read_bytes(ev, &mut ep)?);
+                        }
+                        _ => skip_field(ev, &mut ep, ewt)?,
+                    }
+                }
+                if let Some(mid) = ev_msg_id {
+                    if mid == OEM_CONFIG_EVENT_MSG_ID {
+                        let mut status: u32 = 0;
+                        let mut cmd: u32 = 0;
+                        if let Some(pl) = ev_payload {
                             let mut pp = 0usize;
                             while pp < pl.len() {
                                 let ptag = read_varint(pl, &mut pp)?;
                                 let pf = (ptag >> 3) as u32;
                                 let pwt = (ptag & 0x07) as u8;
                                 match (pf, pwt) {
-                                    (1, 0) => status = Some(read_varint(pl, &mut pp)? as u32),
-                                    (2, 0) => cmd = Some(read_varint(pl, &mut pp)? as u32),
+                                    (1, 0) => status = read_varint(pl, &mut pp)? as u32,
+                                    (2, 0) => cmd = read_varint(pl, &mut pp)? as u32,
                                     _ => skip_field(pl, &mut pp, pwt)?,
                                 }
                             }
                         }
-                        _ => skip_field(ev, &mut ep, ewt)?,
+                        matched_oem = Some((mid, ev_ts, status, cmd));
+                    } else if fallback_ev.is_none() {
+                        fallback_ev = Some((mid, ev_ts));
                     }
                 }
             }
@@ -270,14 +284,28 @@ pub fn decode_oem_config_event(buf: &[u8]) -> Result<OemConfigEvent, ProtoError>
         }
     }
 
-    Ok(OemConfigEvent {
-        suid: Suid {
-            low_bytes: suid_low.ok_or(ProtoError::MissingField("suid.low"))?,
-            high_bytes: suid_high.ok_or(ProtoError::MissingField("suid.high"))?,
-        },
-        event_msg_id: event_msg_id.ok_or(ProtoError::MissingField("event_msg_id"))?,
-        timestamp: timestamp.unwrap_or(0),
-        status: status.ok_or(ProtoError::MissingField("oem_event.status"))?,
-        cmd: cmd.ok_or(ProtoError::MissingField("oem_event.cmd"))?,
-    })
+    let suid = Suid {
+        low_bytes: suid_low.ok_or(ProtoError::MissingField("suid.low"))?,
+        high_bytes: suid_high.ok_or(ProtoError::MissingField("suid.high"))?,
+    };
+
+    if let Some((mid, ts, status, cmd)) = matched_oem {
+        Ok(OemConfigEvent {
+            suid,
+            event_msg_id: mid,
+            timestamp: ts,
+            status,
+            cmd,
+        })
+    } else if let Some((mid, ts)) = fallback_ev {
+        Ok(OemConfigEvent {
+            suid,
+            event_msg_id: mid,
+            timestamp: ts,
+            status: 0,
+            cmd: 0,
+        })
+    } else {
+        Err(ProtoError::MissingField("event_msg_id"))
+    }
 }
