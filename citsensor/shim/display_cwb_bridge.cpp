@@ -31,10 +31,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -213,14 +216,23 @@ class DisplayCwbManager {
             }
             cfg = display_config_;
             cb = callback_;
-            last_submitted_handle_.store(handle_id);
+            inflight_handles_.push_back(handle_id);
         }
+
+        auto rollback_inflight = [&]() {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto it = std::find(inflight_handles_.begin(), inflight_handles_.end(), handle_id);
+            if (it != inflight_handles_.end()) {
+                inflight_handles_.erase(it);
+            }
+        };
 
         NativeHandle nh{};
         nh.fds.reserve(static_cast<size_t>(slot_copy.raw_handle->numFds));
         for (int i = 0; i < slot_copy.raw_handle->numFds; ++i) {
             int dup_fd = fcntl(slot_copy.raw_handle->data[i], F_DUPFD_CLOEXEC, 0);
             if (dup_fd < 0) {
+                rollback_inflight();
                 return -9;  // -EBADF
             }
             nh.fds.emplace_back(dup_fd);
@@ -239,6 +251,7 @@ class DisplayCwbManager {
         ScopedAStatus st =
             cfg->setCWBOutputBuffer(cb, kPrimaryQtiDisplayId, roi, /*postProcessed=*/true, nh);
         if (!st.isOk()) {
+            rollback_inflight();
             ALOGW("IDisplayConfig::setCWBOutputBuffer(handle=%llu) failed: %s",
                   static_cast<unsigned long long>(handle_id), st.getDescription().c_str());
             return -5;  // -EIO
@@ -248,13 +261,48 @@ class DisplayCwbManager {
 
     void setCwbTrigger(bool enabled) { cwb_trigger_enabled_.store(enabled); }
 
-    void onCwbBufferDone(int32_t error, const NativeHandle& /*buffer*/) {
-        const uint64_t handle_id = last_submitted_handle_.load();
+    void onCwbBufferDone(int32_t error, const NativeHandle& buffer) {
         cit_bridge_callbacks cbs{};
         {
             std::lock_guard<std::mutex> lock(cb_mu_);
             cbs = callbacks_;
         }
+
+        uint64_t handle_id = 0;
+        android::sp<IMapper> mapper;
+        CwbBufferSlot slot{};
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            mapper = mapper_;
+            if (!buffer.ints.empty()) {
+                for (const auto& s : slots_) {
+                    if (s.allocated && s.raw_handle != nullptr &&
+                        static_cast<size_t>(s.raw_handle->numInts) == buffer.ints.size() &&
+                        std::memcmp(&s.raw_handle->data[s.raw_handle->numFds], buffer.ints.data(),
+                                    buffer.ints.size() * sizeof(int32_t)) == 0) {
+                        handle_id = s.handle_id;
+                        slot = s;
+                        break;
+                    }
+                }
+            }
+            if (handle_id != 0) {
+                auto it = std::find(inflight_handles_.begin(), inflight_handles_.end(), handle_id);
+                if (it != inflight_handles_.end()) {
+                    inflight_handles_.erase(it);
+                }
+            } else if (!inflight_handles_.empty()) {
+                handle_id = inflight_handles_.front();
+                inflight_handles_.pop_front();
+                for (const auto& s : slots_) {
+                    if (s.allocated && s.handle_id == handle_id) {
+                        slot = s;
+                        break;
+                    }
+                }
+            }
+        }
+
         if (error != 0) {
             ALOGW("notifyCWBBufferDone reported error=%d for handle=%llu", error,
                   static_cast<unsigned long long>(handle_id));
@@ -262,19 +310,6 @@ class DisplayCwbManager {
                 cbs.on_cwb_error(handle_id, error, cbs.user_data);
             }
             return;
-        }
-
-        android::sp<IMapper> mapper;
-        CwbBufferSlot slot{};
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            mapper = mapper_;
-            for (const auto& s : slots_) {
-                if (s.allocated && s.handle_id == handle_id) {
-                    slot = s;
-                    break;
-                }
-            }
         }
         if (!mapper || !slot.imported_buffer || !cbs.on_cwb_done) {
             if (cbs.on_cwb_error) {
@@ -321,6 +356,7 @@ class DisplayCwbManager {
         }
         display_config_.reset();
         callback_.reset();
+        inflight_handles_.clear();
         freeBuffersLocked();
         mapper_.clear();
         allocator_.reset();
@@ -336,6 +372,7 @@ class DisplayCwbManager {
         {
             std::lock_guard<std::mutex> lock(self->mu_);
             self->display_config_.reset();
+            self->inflight_handles_.clear();
             self->need_reconnect_ = true;
         }
         self->reconn_cv_.notify_all();
@@ -504,7 +541,7 @@ class DisplayCwbManager {
     cit_bridge_callbacks callbacks_{};
     std::atomic<bool> cwb_trigger_enabled_{true};
     std::atomic<bool> stop_reconn_{false};
-    std::atomic<uint64_t> last_submitted_handle_{0};
+    std::deque<uint64_t> inflight_handles_;
     bool initialized_ = false;
     bool need_reconnect_ = false;
     uint32_t panel_width_ = kDefaultPanelWidth;
