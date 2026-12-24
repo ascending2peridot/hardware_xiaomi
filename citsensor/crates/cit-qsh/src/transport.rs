@@ -70,6 +70,11 @@ pub struct OemAck {
 pub trait QshTransport: Send {
     fn set_lux(&mut self, lux: f32) -> Result<OemAck, TransportError>;
     fn set_backlight(&mut self, state: u32) -> Result<OemAck, TransportError>;
+
+    /// Optional diagnostic summary (resolved QRTR endpoint and SSR relookup count) for logcat.
+    fn transport_info(&self) -> Option<String> {
+        None
+    }
 }
 
 pub struct QshClient<T: QrtrIo> {
@@ -263,5 +268,13 @@ impl<T: QrtrIo> QshTransport for QshClient<T> {
 
     fn set_backlight(&mut self, state: u32) -> Result<OemAck, TransportError> {
         self.send_oem(OemConfigCmd::SetBacklight(state))
+    }
+
+    fn transport_info(&self) -> Option<String> {
+        let ep = match self.server {
+            Some(a) => format!("node={} port={}", a.node, a.port),
+            None => "unresolved".to_string(),
+        };
+        Some(format!("{ep} relookups={}", self.relookup_count))
     }
 }

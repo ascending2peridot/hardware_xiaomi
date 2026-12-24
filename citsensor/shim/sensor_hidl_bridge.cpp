@@ -10,6 +10,8 @@
 
 #if defined(__ANDROID__)
 
+#define LOG_TAG "CitSensorService"
+
 #include <android/frameworks/sensorservice/1.0/IEventQueue.h>
 #include <android/frameworks/sensorservice/1.0/IEventQueueCallback.h>
 #include <android/frameworks/sensorservice/1.0/ISensorManager.h>
@@ -95,10 +97,17 @@ class HidlSensorBridge {
             const float ch1 = e.u.vec4.y;
             const float ch2 = e.u.vec4.z;
             const float ch3 = e.u.vec4.w;
+            if (!first_event_logged_.exchange(true)) {
+                ALOGI("HIDL first sensor event: vec4=[%.2f, %.2f, %.2f, %.2f] ts=%lld", ch0, ch1,
+                      ch2, ch3, static_cast<long long>(e.timestamp));
+            }
             cit_bridge_invoke_sensor_sample(ch0, ch1, ch2, ch3,
                                             static_cast<uint64_t>(e.timestamp));
             return Void();
         }
+
+      private:
+        std::atomic<bool> first_event_logged_{false};
     };
 
     class DeathCb final : public hidl_death_recipient {
@@ -121,6 +130,7 @@ class HidlSensorBridge {
         manager_->linkToDeath(death_cb_, 0);
 
         int32_t chosen_handle = -1;
+        const char* chosen_kind = "OEM_ALS_33171111";
         auto list_ret = manager_->getSensorList([&](const hidl_vec<SensorInfo>& list, Result res) {
             if (res != Result::OK) return;
             for (const auto& s : list) {
@@ -131,10 +141,12 @@ class HidlSensorBridge {
             }
         });
         if (!list_ret.isOk()) {
+            ALOGW("HIDL ISensorManager::getSensorList IPC failed");
             disconnectLocked();
             return false;
         }
         if (chosen_handle < 0) {
+            chosen_kind = "LIGHT_FALLBACK";
             auto def_ret = manager_->getDefaultSensor(
                 SensorType::LIGHT, [&](const SensorInfo& info, Result res) {
                     if (res == Result::OK) {
@@ -142,6 +154,7 @@ class HidlSensorBridge {
                     }
                 });
             if (!def_ret.isOk() || chosen_handle < 0) {
+                ALOGW("HIDL ISensorManager: neither OEM ALS 33171111 nor LIGHT sensor found");
                 disconnectLocked();
                 return false;
             }
@@ -155,19 +168,22 @@ class HidlSensorBridge {
                 queue_ = q;
             });
         if (!q_ret.isOk() || q_res != Result::OK || !queue_) {
+            ALOGW("HIDL ISensorManager::createEventQueue failed (res=%d)", static_cast<int>(q_res));
             disconnectLocked();
             return false;
         }
 
         auto en_ret = queue_->enableSensor(chosen_handle, kSamplingPeriodUs, 0);
         if (!en_ret.isOk() || en_ret != Result::OK) {
+            ALOGW("HIDL IEventQueue::enableSensor(handle=%d) failed", chosen_handle);
             disconnectLocked();
             return false;
         }
 
         sensor_handle_ = chosen_handle;
         need_reconnect_ = false;
-        ALOGI("HIDL ISensorManager connected (handle=%d)", sensor_handle_);
+        ALOGI("HIDL ISensorManager connected: kind=%s handle=%d period_us=%d", chosen_kind,
+              sensor_handle_, kSamplingPeriodUs);
         return true;
     }
 
@@ -205,6 +221,8 @@ class HidlSensorBridge {
             if (connectLocked()) {
                 backoff_ms = kBackoffMinMs;
             } else {
+                ALOGW("HIDL ISensorManager reconnect failed; next retry in %llu ms",
+                      static_cast<unsigned long long>(backoff_ms));
                 backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
             }
         }

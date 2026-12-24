@@ -7,6 +7,8 @@
 
 #if defined(__ANDROID__) && defined(CIT_USE_NDK_AIDL_FALLBACK)
 
+#define LOG_TAG "CitSensorService"
+
 #include <aidl/vendor/xiaomi/sensor/citsensorservice/BnCitSensorService.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>

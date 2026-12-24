@@ -3,5 +3,6 @@
 
 pub mod aidl_service;
 pub mod ffi;
+pub mod log;
 pub mod ops;
 pub mod workers;

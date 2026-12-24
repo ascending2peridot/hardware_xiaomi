@@ -12,6 +12,8 @@
 
 #if defined(__ANDROID__)
 
+#define LOG_TAG "CitSensorService"
+
 #include <aidl/android/hardware/common/NativeHandle.h>
 #include <aidl/android/hardware/graphics/allocator/AllocationResult.h>
 #include <aidl/android/hardware/graphics/allocator/IAllocator.h>
@@ -126,10 +128,13 @@ class DisplayCwbManager {
         callback_ = ndk::SharedRefBase::make<CwbConfigCallback>(this);
 
         queryPanelDimensionsLocked();
+        ALOGI("DisplayCwbManager: panel dimensions %ux%u", panel_width_, panel_height_);
         if (!initGrallocAndBuffersLocked()) {
             ALOGW("Gralloc double-buffer init incomplete; CWB will remain inactive until retry");
         }
-        connectDisplayConfigLocked();
+        if (!connectDisplayConfigLocked()) {
+            ALOGW("IDisplayConfig/default unavailable at init; background reconnect active");
+        }
 
         reconn_thread_ = std::thread([this]() { reconnectLoop(); });
         initialized_ = true;
@@ -216,6 +221,8 @@ class DisplayCwbManager {
             cbs = callbacks_;
         }
         if (error != 0) {
+            ALOGW("notifyCWBBufferDone reported error=%d for handle=%llu", error,
+                  static_cast<unsigned long long>(handle_id));
             if (cbs.on_cwb_error) {
                 cbs.on_cwb_error(handle_id, error, cbs.user_data);
             }
@@ -252,6 +259,9 @@ class DisplayCwbManager {
                 mapped = data;
             });
         if (!ret.isOk() || lock_err != Error::NONE || mapped == nullptr) {
+            ALOGW("IMapper::lock failed for handle=%llu (ret=%d err=%d mapped=%p)",
+                  static_cast<unsigned long long>(handle_id), ret.isOk(),
+                  static_cast<int>(lock_err), mapped);
             if (cbs.on_cwb_error) {
                 cbs.on_cwb_error(handle_id, -5, cbs.user_data);
             }
@@ -386,6 +396,9 @@ class DisplayCwbManager {
             slots_[i].height = panel_height_;
             slots_[i].stride_pixels = static_cast<uint32_t>(res.stride);
             slots_[i].allocated = true;
+            ALOGI("Gralloc CWB slot %zu ready: handle=%llu %ux%u stride_px=%u", i,
+                  static_cast<unsigned long long>(slots_[i].handle_id), panel_width_, panel_height_,
+                  slots_[i].stride_pixels);
         }
         return true;
     }
@@ -441,6 +454,8 @@ class DisplayCwbManager {
             if (connectDisplayConfigLocked()) {
                 backoff_ms = kBackoffMinMs;
             } else {
+                ALOGW("IDisplayConfig reconnect failed; next retry in %llu ms",
+                      static_cast<unsigned long long>(backoff_ms));
                 backoff_ms = std::min(backoff_ms * 2, kBackoffMaxMs);
             }
         }

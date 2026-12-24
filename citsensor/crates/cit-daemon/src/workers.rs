@@ -3,7 +3,9 @@
 //! and end-to-end ALS/CWB/Display/QSH runtime pipeline.
 
 use crate::aidl_service::{CitServiceCore, CwbDumpRequest};
+use crate::log::{is_verbose, LogThrottle, DEFAULT_TELEMETRY_INTERVAL_NS};
 use crate::ops::CitOps;
+use crate::{cit_debug, cit_info, cit_warn};
 use cit_core::als_pipeline::{
     build_input_data, process_als, AlsProcessorState, ProcessOutput,
 };
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCHED_FIFO: i32 = 1;
 pub const CWB_DUMP_FIFO_PRIO: i32 = 2;
@@ -66,21 +68,56 @@ impl QshWorkerHandle {
         let join = thread::Builder::new()
             .name("qsh_io".into())
             .spawn(move || {
-                let _ = apply_worker_nice();
+                if apply_worker_nice() {
+                    cit_info!("qsh_io: thread started (nice={WORKER_NICE_LEVEL})");
+                } else {
+                    cit_warn!("qsh_io: thread started (setpriority nice={WORKER_NICE_LEVEL} failed)");
+                }
+                let mut lux_ok_count: u64 = 0;
+                let mut last_lux_log: Option<Instant> = None;
+                let mut last_lux_logged_count: u64 = 0;
+
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
-                        QshCommand::SetLux(lux) => {
-                            if let Err(e) = transport.set_lux(lux) {
-                                eprintln!("[cit-daemon][qsh_io] set_lux({lux}) error: {e}");
+                        QshCommand::SetLux(lux) => match transport.set_lux(lux) {
+                            Ok(ack) => {
+                                lux_ok_count += 1;
+                                let now = Instant::now();
+                                let should_log = is_verbose()
+                                    || last_lux_log.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(5));
+                                if should_log {
+                                    let delta = lux_ok_count - last_lux_logged_count;
+                                    let ep = transport.transport_info().unwrap_or_default();
+                                    cit_info!(
+                                        "qsh_io: set_lux ACK lux={lux:.2} txn={} report_id={} status={} ok_total={lux_ok_count} (+{delta}) {ep}",
+                                        ack.txn_id,
+                                        ack.report_id,
+                                        ack.event.status
+                                    );
+                                    last_lux_log = Some(now);
+                                    last_lux_logged_count = lux_ok_count;
+                                }
                             }
-                        }
-                        QshCommand::SetBacklight(state) => {
-                            if let Err(e) = transport.set_backlight(state) {
-                                eprintln!(
-                                    "[cit-daemon][qsh_io] set_backlight({state}) error: {e}"
+                            Err(e) => {
+                                let ep = transport.transport_info().unwrap_or_default();
+                                cit_warn!("qsh_io: set_lux({lux:.2}) error: {e} {ep}");
+                            }
+                        },
+                        QshCommand::SetBacklight(state) => match transport.set_backlight(state) {
+                            Ok(ack) => {
+                                let ep = transport.transport_info().unwrap_or_default();
+                                cit_info!(
+                                    "qsh_io: set_backlight({state}) ACK txn={} report_id={} status={} {ep}",
+                                    ack.txn_id,
+                                    ack.report_id,
+                                    ack.event.status
                                 );
                             }
-                        }
+                            Err(e) => {
+                                let ep = transport.transport_info().unwrap_or_default();
+                                cit_warn!("qsh_io: set_backlight({state}) error: {e} {ep}");
+                            }
+                        },
                         QshCommand::Shutdown => break,
                     }
                 }
@@ -120,15 +157,13 @@ pub trait QshDispatcher: Send + Sync {
 impl QshDispatcher for QshWorkerHandle {
     fn dispatch_lux(&self, lux: f32) {
         if !self.send_lux_nonblocking(lux) {
-            eprintln!("[cit-daemon][qsh_io] warning: command queue full, dropped set_lux({lux})");
+            cit_warn!("qsh_io: command queue full, dropped set_lux({lux:.2})");
         }
     }
 
     fn dispatch_backlight(&self, state: u32) {
         if !self.send_backlight_nonblocking(state) {
-            eprintln!(
-                "[cit-daemon][qsh_io] warning: command queue full, dropped set_backlight({state})"
-            );
+            cit_warn!("qsh_io: command queue full, dropped set_backlight({state})");
         }
     }
 }
@@ -428,20 +463,52 @@ pub fn spawn_cwb_dump_worker(
     thread::Builder::new()
         .name("cwb_dump".into())
         .spawn(move || {
-            let _ = apply_cwb_rt_priority();
+            if apply_cwb_rt_priority() {
+                cit_info!("cwb_dump: thread started (SCHED_FIFO prio={CWB_DUMP_FIFO_PRIO})");
+            } else {
+                cit_warn!(
+                    "cwb_dump: failed setting SCHED_FIFO prio={CWB_DUMP_FIFO_PRIO} (check CAP_SYS_NICE); running normal priority"
+                );
+            }
+            let skip_throttle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+            let mut first_submit_logged = false;
+
             while let Ok(req) = rx.recv() {
                 let acquired = {
                     let mut eng = pipeline.lock().unwrap();
                     eng.acquire_cwb_slot(req, ops.as_ref())
                 };
-                if let Ok(Some((_slot, hid))) = acquired {
-                    if let Err(err) = ops.submit_cwb_buffer(hid) {
-                        eprintln!(
-                            "[cit-daemon][cwb_dump] submit_cwb_buffer(handle={hid}) failed: {err}"
-                        );
+                match acquired {
+                    Ok(Some((slot, hid))) => {
+                        if let Err(err) = ops.submit_cwb_buffer(hid) {
+                            cit_warn!(
+                                "cwb_dump: submit_cwb_buffer(slot={slot}, handle={hid}) failed: {err}"
+                            );
+                            let now_ns = ops.monotonic_time_ns();
+                            let mut eng = pipeline.lock().unwrap();
+                            eng.on_cwb_error(Some(hid), now_ns);
+                        } else if !first_submit_logged {
+                            first_submit_logged = true;
+                            cit_info!(
+                                "cwb_dump: first submit_cwb_buffer OK (slot={slot}, handle={hid}, br={})",
+                                req.brightness
+                            );
+                        } else {
+                            cit_debug!(
+                                "cwb_dump: submit_cwb_buffer OK (slot={slot}, handle={hid})"
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        cit_debug!("cwb_dump: dropped frame after screen_on");
+                    }
+                    Err(reason) => {
                         let now_ns = ops.monotonic_time_ns();
-                        let mut eng = pipeline.lock().unwrap();
-                        eng.on_cwb_error(Some(hid), now_ns);
+                        if matches!(reason, CwbAcquireError::DisplayOff) {
+                            cit_debug!("cwb_dump: skipped ({reason:?})");
+                        } else if let Some(sup) = skip_throttle.check(now_ns) {
+                            cit_warn!("cwb_dump: skipped ({reason:?}, suppressed={sup})");
+                        }
                     }
                 }
             }
@@ -461,6 +528,11 @@ pub fn spawn_display_info_worker(
         .name("DisplayInfo".into())
         .spawn(move || {
             let _ = apply_worker_nice();
+            let init_br = ops.read_backlight();
+            let init_flat = ops.read_flatmode();
+            cit_info!(
+                "DisplayInfo: thread started (nice={WORKER_NICE_LEVEL}, initial backlight={init_br:?}, flatmode={init_flat:?})"
+            );
             let mut last_br: Option<i32> = None;
             let mut last_power: Option<i32> = None;
             let mut last_flat: Option<i32> = None;
@@ -470,12 +542,17 @@ pub fn spawn_display_info_worker(
                     let power = if br > 0 { 1 } else { 0 };
                     let now_ns = ops.monotonic_time_ns();
                     if last_power != Some(power) {
+                        cit_info!(
+                            "DisplayInfo: power transition {:?} -> {power} (backlight={br})",
+                            last_power
+                        );
                         let info = [-1, -1, -1, -1, 0, power, -1, 0, 0, 0];
                         let mut eng = pipeline.lock().unwrap();
                         eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
                         last_power = Some(power);
                     }
                     if last_br != Some(br) {
+                        cit_debug!("DisplayInfo: brightness {:?} -> {br}", last_br);
                         let info = [-1, -1, br, -1, 0, -1, -1, 0, 0, 0];
                         let mut eng = pipeline.lock().unwrap();
                         eng.handle_display_info_async(&info, now_ns, ops.as_ref(), qsh.as_ref());
@@ -484,6 +561,7 @@ pub fn spawn_display_info_worker(
                 }
                 if let Some(flat) = ops.read_flatmode() {
                     if last_flat != Some(flat) {
+                        cit_info!("DisplayInfo: flatmode {:?} -> {flat}", last_flat);
                         let now_ns = ops.monotonic_time_ns();
                         let info = [-1, -1, -1, -1, 0, -1, flat, 0, 0, 0];
                         let mut eng = pipeline.lock().unwrap();

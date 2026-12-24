@@ -14,6 +14,7 @@
 //! emit an explicit warning log and return `ERR_NOT_SUP (-95, -ENOTSUP)` under `AStatus_newOk`.
 
 use crate::ops::CitOps;
+use crate::{cit_debug, cit_info, cit_warn};
 use cit_core::config::{LightSensorCali, LightSensorConfig};
 use cit_core::hall::HallReader;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +48,7 @@ pub struct CitServiceCore {
     hall: Mutex<Option<HallReader>>,
     cwb_tx: SyncSender<CwbDumpRequest>,
     verbose_log: AtomicBool,
+    first_cwb_trigger_logged: AtomicBool,
 }
 
 impl CitServiceCore {
@@ -61,6 +63,7 @@ impl CitServiceCore {
             hall: Mutex::new(None),
             cwb_tx,
             verbose_log: AtomicBool::new(false),
+            first_cwb_trigger_logged: AtomicBool::new(false),
         }
     }
 
@@ -77,17 +80,18 @@ impl CitServiceCore {
         let mut guard = self.hall.lock().unwrap();
         if !enable {
             *guard = None;
+            cit_info!("initHallSocket(false): closed Hall reader");
             return ERR_OK;
         }
         if guard.is_none() {
             let path = self.ops.hall_device_path();
             match HallReader::open_readonly(&path) {
-                Ok(reader) => *guard = Some(reader),
+                Ok(reader) => {
+                    cit_info!("initHallSocket(true): opened {}", path.display());
+                    *guard = Some(reader);
+                }
                 Err(e) => {
-                    eprintln!(
-                        "[cit-daemon] initHallSocket failed opening {}: {e}",
-                        path.display()
-                    );
+                    cit_warn!("initHallSocket failed opening {}: {e}", path.display());
                     return -1;
                 }
             }
@@ -101,7 +105,7 @@ impl CitServiceCore {
         match guard.as_mut() {
             Some(reader) => reader.read_hall_event(),
             None => {
-                eprintln!("[cit-daemon] getHallEvent: Hall reader not initialized");
+                cit_warn!("getHallEvent: Hall reader not initialized");
                 -1
             }
         }
@@ -109,16 +113,16 @@ impl CitServiceCore {
 
     /// Tx 3: `calibrate(int sensorType, int mode) -> int` (Out of MVP -> F6)
     pub fn calibrate(&self, sensor_type: i32, mode: i32) -> i32 {
-        eprintln!(
-            "[cit-daemon] calibrate(type={sensor_type}, mode={mode}) not supported in MVP (requires F6 QSH wire capture); returning -ENOTSUP"
+        cit_warn!(
+            "calibrate(type={sensor_type}, mode={mode}) not supported in MVP (requires F6); returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 4: `channelCalibrate(int sensorType, int channel, float value) -> int` (Out of MVP -> F6)
     pub fn channel_calibrate(&self, sensor_type: i32, channel: i32, value: f32) -> i32 {
-        eprintln!(
-            "[cit-daemon] channelCalibrate(type={sensor_type}, ch={channel}, val={value}) not supported in MVP (requires F6); returning -ENOTSUP"
+        cit_warn!(
+            "channelCalibrate(type={sensor_type}, ch={channel}, val={value}) not supported in MVP (requires F6); returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
@@ -133,8 +137,8 @@ impl CitServiceCore {
         param2: i32,
     ) -> i32 {
         if param2 < 0 || (param2 as usize) > data.len() {
-            eprintln!(
-                "[cit-daemon] getConfig invalid bounds: param2={param2}, data_len={}",
+            cit_warn!(
+                "getConfig invalid bounds: param2={param2}, data_len={}",
                 data.len()
             );
             return ERR_INVAL;
@@ -159,8 +163,8 @@ impl CitServiceCore {
                 ERR_OK
             }
             _ => {
-                eprintln!(
-                    "[cit-daemon] getConfig(type={sensor_type}, param1={param1}) QSH registry not supported in MVP; returning -ENOTSUP"
+                cit_warn!(
+                    "getConfig(type={sensor_type}, param1={param1}) QSH registry not supported in MVP; returning -ENOTSUP"
                 );
                 ERR_NOT_SUP
             }
@@ -179,54 +183,74 @@ impl CitServiceCore {
                 if !cali.channel_scale.is_empty() {
                     cali.channel_scale[0] = value as f64;
                     *guard = Arc::new(updated);
+                    cit_info!("setConfig: updated channel_scale[0]={value}");
                     return ERR_OK;
                 }
             }
             return ERR_INVAL;
         }
-        eprintln!(
-            "[cit-daemon] setConfig(type={sensor_type}, param={param}) QSH registry not supported in MVP; returning -ENOTSUP"
+        cit_warn!(
+            "setConfig(type={sensor_type}, param={param}) QSH registry not supported in MVP; returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 7: `selftest(int sensorType, int mode) -> int` (Out of MVP -> F6)
     pub fn selftest(&self, sensor_type: i32, mode: i32) -> i32 {
-        eprintln!(
-            "[cit-daemon] selftest(type={sensor_type}, mode={mode}) not supported in MVP (requires F6 QSH 0x203/0x402); returning -ENOTSUP"
+        cit_warn!(
+            "selftest(type={sensor_type}, mode={mode}) not supported in MVP (requires F6); returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 8: `collectData(int sensorType) -> int` (Disabled: darkcal lab blocker + F5 security fix)
     pub fn collect_data(&self, sensor_type: i32) -> i32 {
-        eprintln!(
-            "[cit-daemon] collectData(type={sensor_type}) disabled in MVP (F5 security fix / no darkcal lab); returning -ENOTSUP"
+        cit_warn!(
+            "collectData(type={sensor_type}) disabled in MVP (F5 security fix / no darkcal lab); returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 9: `triggerCwbDump(int sensorType, int brightness, boolean force) -> int`
     pub fn trigger_cwb_dump(&self, sensor_type: i32, brightness: i32, force: bool) -> i32 {
+        if !self.first_cwb_trigger_logged.swap(true, Ordering::Relaxed) {
+            cit_info!(
+                "AIDL triggerCwbDump first call: sensor_type={sensor_type} brightness={brightness} force={force}"
+            );
+        } else {
+            cit_debug!(
+                "AIDL triggerCwbDump: sensor_type={sensor_type} brightness={brightness} force={force}"
+            );
+        }
         if sensor_type != 0 {
             return ERR_OK;
         }
-        let _ = self.cwb_tx.try_send(CwbDumpRequest { brightness, force });
+        if self
+            .cwb_tx
+            .try_send(CwbDumpRequest { brightness, force })
+            .is_err()
+        {
+            cit_warn!("triggerCwbDump: cwb_dump queue full, dropped request");
+        }
         ERR_OK
     }
 
     /// Tx 10: `enableCitSensorServiceLog(boolean enable)`
     pub fn enable_log(&self, enable: bool) {
         self.verbose_log.store(enable, Ordering::Relaxed);
+        crate::log::set_verbose(enable);
+        cit_info!("enableCitSensorServiceLog: verbose={enable}");
     }
 
     /// Tx 11: `getCalibrated() -> String`
     pub fn get_calibrated(&self) -> String {
         let snap = self.snapshot();
-        match &snap.cali {
+        let res = match &snap.cali {
             Some(c) if !c.channel_scale.is_empty() && !c.cali_rows_a.is_empty() => "0".to_string(),
             _ => "CHECK_HW".to_string(),
-        }
+        };
+        cit_debug!("getCalibrated -> {res}");
+        res
     }
 
     /// Tx 12: `setBrightness(int brightness) -> int`
@@ -235,18 +259,27 @@ impl CitServiceCore {
     pub fn set_brightness(&self, brightness: i32) -> i32 {
         let max_br = match self.ops.read_max_brightness() {
             Ok(v) if v >= 0 => v,
-            Err(e) => return e,
+            Err(e) => {
+                cit_warn!("setBrightness: failed reading max_brightness ({e})");
+                return e;
+            }
             Ok(_) => return ERR_INVAL,
         };
         if brightness < 0 || brightness > max_br {
-            eprintln!(
-                "[cit-daemon] setBrightness: rejected out-of-range brightness={brightness} (max={max_br})"
+            cit_warn!(
+                "setBrightness: rejected out-of-range brightness={brightness} (max={max_br})"
             );
             return ERR_INVAL;
         }
         match self.ops.write_brightness(brightness) {
-            Ok(()) => ERR_OK,
-            Err(e) => e,
+            Ok(()) => {
+                cit_debug!("setBrightness: wrote brightness={brightness}");
+                ERR_OK
+            }
+            Err(e) => {
+                cit_warn!("setBrightness: write({brightness}) failed ({e})");
+                e
+            }
         }
     }
 
@@ -255,8 +288,8 @@ impl CitServiceCore {
     pub fn set_array_config(&self, sensor_type: i32, data: &mut [f32], length: i32) -> i32 {
         if length < 0 || (length as usize) > data.len() || (length as usize) > MAX_ARRAY_CONFIG_LEN
         {
-            eprintln!(
-                "[cit-daemon] setArrayConfig invalid bounds: length={length}, data_len={}",
+            cit_warn!(
+                "setArrayConfig invalid bounds: length={length}, data_len={}",
                 data.len()
             );
             return ERR_INVAL;
@@ -264,32 +297,30 @@ impl CitServiceCore {
         if data[..length as usize].iter().any(|v| !v.is_finite()) {
             return ERR_INVAL;
         }
-        eprintln!(
-            "[cit-daemon] setArrayConfig(type={sensor_type}, len={length}) QSH registry not supported in MVP; returning -ENOTSUP"
+        cit_warn!(
+            "setArrayConfig(type={sensor_type}, len={length}) QSH registry not supported in MVP; returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 14: `getSensorSn(int sensorType, inout char[] sn) -> int` (Out of MVP -> F6)
     pub fn get_sensor_sn(&self, sensor_type: i32, _sn: &mut [u16]) -> i32 {
-        eprintln!(
-            "[cit-daemon] getSensorSn(type={sensor_type}) not supported in MVP (requires F6 QSH); returning -ENOTSUP"
+        cit_warn!(
+            "getSensorSn(type={sensor_type}) not supported in MVP (requires F6); returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 15: `getRegData(int sensorType) -> int` (Out of MVP -> F6)
     pub fn get_reg_data(&self, sensor_type: i32) -> i32 {
-        eprintln!(
-            "[cit-daemon] getRegData(type={sensor_type}) not supported in MVP (requires F6 QSH); returning -ENOTSUP"
+        cit_warn!(
+            "getRegData(type={sensor_type}) not supported in MVP (requires F6); returning -ENOTSUP"
         );
         ERR_NOT_SUP
     }
 
     /// Tx 16: `misCheck()` (Disabled: `libmisight.so` removed from daemon per locked decision #2)
     pub fn mis_check(&self) {
-        eprintln!(
-            "[cit-daemon] misCheck disabled (libmisight.so removed in clean-room MVP)"
-        );
+        cit_warn!("misCheck disabled (libmisight.so removed in clean-room MVP)");
     }
 }

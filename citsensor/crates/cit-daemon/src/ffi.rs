@@ -8,12 +8,20 @@
 //! safe no-ops so `cargo test` exercises the entire C ABI dispatch without Android libraries.
 
 use crate::aidl_service::{CitServiceCore, ERR_INVAL};
+use crate::log::{LogThrottle, DEFAULT_TELEMETRY_INTERVAL_NS};
 use crate::ops::CitOps;
 use crate::workers::{PipelineEngine, QshDispatcher};
+use crate::{cit_info, cit_warn};
 use std::ffi::c_void;
 use std::ptr;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+
+static CWB_DONE_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+static ALS_LUX_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+static ALS_SKIP_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+static FIRST_SENSOR_LOGGED: AtomicBool = AtomicBool::new(false);
 
 /// Shared runtime state backing both the 16 AIDL `cit_rs_*` exports and the C++ bridge callbacks.
 pub struct DaemonRuntime {
@@ -241,6 +249,9 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done(
     let total_bytes = match row_pixels.checked_mul(h).and_then(|px| px.checked_mul(3)) {
         Some(n) if n > 0 && !rgb_data.is_null() => n,
         _ => {
+            cit_warn!(
+                "on_cwb_done(handle={handle_id}) invalid buffer ptr/dims ({width}x{height} stride={stride})"
+            );
             let now_ns = rt.ops.monotonic_time_ns();
             rt.pipeline.lock().unwrap().on_cwb_error(Some(handle_id), now_ns);
             return;
@@ -249,7 +260,7 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done(
     let frame_rgb = slice::from_raw_parts(rgb_data, total_bytes);
     let mut eng = rt.pipeline.lock().unwrap();
     let brightness = eng.effective_brightness(rt.ops.as_ref());
-    if let Err(e) = eng.on_cwb_buffer_done_frame(
+    match eng.on_cwb_buffer_done_frame(
         handle_id,
         brightness,
         timestamp_ns,
@@ -258,7 +269,21 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done(
         h,
         3,
     ) {
-        eprintln!("[cit-daemon] on_cwb_done(handle={handle_id}) parse error: {e}");
+        Ok(res) => {
+            let now_ns = rt.ops.monotonic_time_ns();
+            if let Some(sup) = CWB_DONE_THROTTLE.check(now_ns) {
+                let q0 = res.quadrants[0];
+                cit_info!(
+                    "CWB parsed OK: handle={handle_id} {width}x{height} stride={stride} br={brightness} q0_rgb=[{:.2},{:.2},{:.2}] suppressed={sup}",
+                    q0[0],
+                    q0[1],
+                    q0[2]
+                );
+            }
+        }
+        Err(e) => {
+            cit_warn!("on_cwb_done(handle={handle_id}) parse error: {e}");
+        }
     }
 }
 
@@ -271,7 +296,7 @@ pub unsafe extern "C" fn cit_rs_on_cwb_error(
     let Some(rt) = current_runtime() else {
         return;
     };
-    eprintln!("[cit-daemon] on_cwb_error(handle={handle_id}, err={err_code})");
+    cit_warn!("on_cwb_error(handle={handle_id}, err={err_code})");
     let now_ns = rt.ops.monotonic_time_ns();
     let hid = if handle_id == 0 { None } else { Some(handle_id) };
     rt.pipeline.lock().unwrap().on_cwb_error(hid, now_ns);
@@ -309,13 +334,33 @@ pub unsafe extern "C" fn cit_rs_on_sensor_sample(
     };
     let mut eng = rt.pipeline.lock().unwrap();
     let br = eng.effective_brightness(rt.ops.as_ref());
-    let _ = eng.on_sensor_sample_async(
-        &rt.service,
-        br,
-        br,
-        [ch0, ch1, ch2, ch3],
-        rt.qsh.as_ref(),
-    );
+    let has_cwb = eng.last_rgb.is_some();
+    let has_cali = rt.service.snapshot().cali.is_some();
+    if !FIRST_SENSOR_LOGGED.swap(true, Ordering::Relaxed) {
+        cit_info!(
+            "HIDL first sensor sample: raw=[{ch0:.2},{ch1:.2},{ch2:.2},{ch3:.2}] br={br} has_cwb={has_cwb} has_cali={has_cali}"
+        );
+    }
+    let flat = eng.display.flatmode;
+    match eng.on_sensor_sample_async(&rt.service, br, br, [ch0, ch1, ch2, ch3], rt.qsh.as_ref()) {
+        Some(out) => {
+            let now_ns = rt.ops.monotonic_time_ns();
+            if let Some(sup) = ALS_LUX_THROTTLE.check(now_ns) {
+                cit_info!(
+                    "ALS lux={:.2} (br={br} flat={flat} raw=[{ch0:.1},{ch1:.1},{ch2:.1},{ch3:.1}] suppressed={sup})",
+                    out.output_lux
+                );
+            }
+        }
+        None => {
+            let now_ns = rt.ops.monotonic_time_ns();
+            if let Some(sup) = ALS_SKIP_THROTTLE.check(now_ns) {
+                cit_warn!(
+                    "ALS skipped: waiting for prerequisites (has_cwb={has_cwb}, has_cali={has_cali}, suppressed={sup})"
+                );
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
