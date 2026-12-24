@@ -26,6 +26,7 @@
 #include <android/hardware/graphics/mapper/4.0/IMapper.h>
 #include <cutils/native_handle.h>
 #include <fcntl.h>
+#include <hidl/HidlSupport.h>
 #include <log/log.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,10 +46,27 @@ namespace {
 using aidl::android::hardware::common::NativeHandle;
 using aidl::android::hardware::graphics::allocator::AllocationResult;
 using aidl::android::hardware::graphics::allocator::IAllocator;
+using aidl::vendor::qti::hardware::display::config::Attributes;
 using aidl::vendor::qti::hardware::display::config::BnDisplayConfigCallback;
+using aidl::vendor::qti::hardware::display::config::CameraSmoothOp;
+using aidl::vendor::qti::hardware::display::config::DisplayType;
 using aidl::vendor::qti::hardware::display::config::IDisplayConfig;
+using aidl::vendor::qti::hardware::display::config::IDisplayConfigCallback;
 using aidl::vendor::qti::hardware::display::config::Rect;
+using aidl::vendor::qti::hardware::display::config::TUIEventType;
 using android::hardware::hidl_handle;
+using android::hardware::hidl_vec;
+
+template <typename T>
+struct MemberArg3;
+
+template <typename C, typename R, typename A1, typename A2, typename A3>
+struct MemberArg3<R (C::*)(A1, A2, A3)> {
+    using type = A3;
+};
+
+using FpsMitigationArg3 =
+    typename MemberArg3<decltype(&IDisplayConfigCallback::notifyFpsMitigation)>::type;
 using android::hardware::graphics::common::V1_2::BufferUsage;
 using android::hardware::graphics::common::V1_2::PixelFormat;
 using android::hardware::graphics::mapper::V4_0::Error;
@@ -88,6 +106,22 @@ class CwbConfigCallback final : public BnDisplayConfigCallback {
     explicit CwbConfigCallback(DisplayCwbManager* owner) : owner_(owner) {}
 
     ScopedAStatus notifyCWBBufferDone(int32_t error, const NativeHandle& buffer) override;
+    ScopedAStatus notifyQsyncChange(bool, int32_t, int32_t) override {
+        return ScopedAStatus::ok();
+    }
+    ScopedAStatus notifyIdleStatus(bool) override { return ScopedAStatus::ok(); }
+    ScopedAStatus notifyCameraSmoothInfo(CameraSmoothOp, int32_t) override {
+        return ScopedAStatus::ok();
+    }
+    ScopedAStatus notifyResolutionChange(int32_t, const Attributes&) override {
+        return ScopedAStatus::ok();
+    }
+    ScopedAStatus notifyFpsMitigation(int32_t, const Attributes&, FpsMitigationArg3) override {
+        return ScopedAStatus::ok();
+    }
+    ScopedAStatus notifyTUIEventDone(int32_t, DisplayType, TUIEventType) override {
+        return ScopedAStatus::ok();
+    }
 
   private:
     DisplayCwbManager* owner_;
@@ -343,12 +377,13 @@ class DisplayCwbManager {
         info.usage = static_cast<uint64_t>(BufferUsage::CPU_READ_OFTEN) |
                      static_cast<uint64_t>(BufferUsage::COMPOSER_OVERLAY);
 
-        IMapper::BufferDescriptor desc{};
+        hidl_vec<uint8_t> desc{};
         Error desc_err = Error::NONE;
-        auto desc_ret = mapper_->createDescriptor(info, [&](Error err, const auto& d) {
-            desc_err = err;
-            desc = d;
-        });
+        auto desc_ret =
+            mapper_->createDescriptor(info, [&](Error err, const hidl_vec<uint8_t>& d) {
+                desc_err = err;
+                desc = d;
+            });
         if (!desc_ret.isOk() || desc_err != Error::NONE) {
             ALOGE("IMapper::createDescriptor failed: %d", static_cast<int>(desc_err));
             return false;
