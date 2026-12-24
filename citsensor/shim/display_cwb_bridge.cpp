@@ -27,13 +27,14 @@
 #include <cutils/native_handle.h>
 #include <fcntl.h>
 #include <log/log.h>
-#include <qd_utils.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -309,13 +310,15 @@ class DisplayCwbManager {
     void queryPanelDimensionsLocked() {
         panel_width_ = kDefaultPanelWidth;
         panel_height_ = kDefaultPanelHeight;
-        int active_cfg = qdutils::getActiveConfig(0);
-        if (active_cfg >= 0) {
-            qdutils::DisplayAttributes attr{};
-            if (qdutils::getDisplayAttributes(active_cfg, 0, attr) == 0 && attr.xres > 0 &&
-                attr.yres > 0) {
-                panel_width_ = static_cast<uint32_t>(attr.xres);
-                panel_height_ = static_cast<uint32_t>(attr.yres);
+        // Try DRM connector mode (e.g. "1280x2712") without coupling to SoC-specific libqdutils.
+        std::ifstream modes("/sys/class/drm/card0-DSI-1/modes");
+        std::string line;
+        if (modes.is_open() && std::getline(modes, line)) {
+            unsigned int w = 0;
+            unsigned int h = 0;
+            if (std::sscanf(line.c_str(), "%ux%u", &w, &h) == 2 && w > 0 && h > 0) {
+                panel_width_ = w;
+                panel_height_ = h;
             }
         }
     }
