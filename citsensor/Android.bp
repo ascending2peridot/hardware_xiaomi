@@ -12,7 +12,6 @@ rust_library_rlib {
     crate_name: "cit_core",
     srcs: ["crates/cit-core/src/lib.rs"],
     edition: "2021",
-    vendor_available: true,
     device_specific: true,
     host_supported: true,
 }
@@ -22,7 +21,6 @@ rust_library_rlib {
     crate_name: "cit_qsh",
     srcs: ["crates/cit-qsh/src/lib.rs"],
     edition: "2021",
-    vendor_available: true,
     device_specific: true,
     host_supported: true,
 }
@@ -32,7 +30,6 @@ rust_library_rlib {
     crate_name: "cit_daemon",
     srcs: ["crates/cit-daemon/src/lib.rs"],
     edition: "2021",
-    vendor_available: true,
     device_specific: true,
     host_supported: true,
     rustlibs: [
