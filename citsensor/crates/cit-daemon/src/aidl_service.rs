@@ -178,14 +178,20 @@ impl CitServiceCore {
         }
         if param == LOCAL_CFG_CHANNEL_SCALE {
             let mut guard = self.snapshot.write().unwrap();
-            let mut updated = (**guard).clone();
+            let has_scale = guard
+                .cali
+                .as_ref()
+                .map_or(false, |c| !c.channel_scale.is_empty());
+            if !has_scale {
+                return ERR_INVAL;
+            }
+            // Copy-on-write: mutates in place in O(1) when no reader holds an older Arc,
+            // and transparently clones only if another thread currently holds a snapshot.
+            let updated = Arc::make_mut(&mut *guard);
             if let Some(cali) = &mut updated.cali {
-                if !cali.channel_scale.is_empty() {
-                    cali.channel_scale[0] = value as f64;
-                    *guard = Arc::new(updated);
-                    cit_info!("setConfig: updated channel_scale[0]={value}");
-                    return ERR_OK;
-                }
+                cali.channel_scale[0] = value as f64;
+                cit_info!("setConfig: updated channel_scale[0]={value}");
+                return ERR_OK;
             }
             return ERR_INVAL;
         }

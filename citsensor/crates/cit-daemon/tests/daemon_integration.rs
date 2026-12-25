@@ -217,9 +217,23 @@ fn test_all_16_aidl_methods_and_security_fixes_f1_to_f8() {
     assert_eq!(buf[0], 1.033781f32);
     assert_eq!(svc.get_config(5, &mut buf, 99, 1), ERR_NOT_SUP);
 
-    // Tx 6: setConfig
+    // Tx 6: setConfig (COW snapshot semantics: prior Arc keeps old value; unique Arc mutates in place)
     assert_eq!(svc.set_config(5, LOCAL_CFG_CHANNEL_SCALE, f32::NAN), ERR_INVAL);
+    let snap_before = svc.snapshot();
+    assert_eq!(snap_before.cali.as_ref().unwrap().channel_scale[0], 1.033781);
     assert_eq!(svc.set_config(5, LOCAL_CFG_CHANNEL_SCALE, 1.05), ERR_OK);
+    // Old snapshot held by concurrent reader MUST remain untouched (COW).
+    assert_eq!(snap_before.cali.as_ref().unwrap().channel_scale[0], 1.033781);
+    assert_eq!(svc.get_config(5, &mut buf, LOCAL_CFG_CHANNEL_SCALE, 1), ERR_OK);
+    assert_eq!(buf[0], 1.05f32);
+    drop(snap_before);
+    // With unique ownership, Arc::make_mut updates in-place without cloning.
+    let ptr_before = Arc::as_ptr(&svc.snapshot());
+    assert_eq!(svc.set_config(5, LOCAL_CFG_CHANNEL_SCALE, 1.06), ERR_OK);
+    let ptr_after = Arc::as_ptr(&svc.snapshot());
+    assert_eq!(ptr_before, ptr_after);
+    assert_eq!(svc.get_config(5, &mut buf, LOCAL_CFG_CHANNEL_SCALE, 1), ERR_OK);
+    assert_eq!(buf[0], 1.06f32);
     assert_eq!(svc.set_config(5, 99, 1.0), ERR_NOT_SUP);
 
     // Tx 9: triggerCwbDump

@@ -48,15 +48,17 @@ pub fn low_lux_stable_filter(hist: &mut Vec<f64>, x: f64) -> f64 {
 
     if n == 10 {
         hist.remove(0);
+        hist.push(x);
+        let mut out_sum = 0.0f64;
+        for &v in hist.iter() {
+            out_sum = out_sum + v;
+        }
+        out_sum / 10.0
+    } else {
+        hist.push(x);
+        // Output is the mean of the `n` previous items already summed above (bit-identical).
+        mean
     }
-    hist.push(x);
-
-    let k = if n == 10 { 10 } else { n };
-    let mut out_sum = 0.0f64;
-    for &v in &hist[..k] {
-        out_sum = out_sum + v;
-    }
-    out_sum / (k as f64)
 }
 
 /// `updateArray` (`20-residual-neon.md` §3):

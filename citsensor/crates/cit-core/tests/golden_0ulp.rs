@@ -484,6 +484,76 @@ fn test_low_lux_filter_update_array_and_brightness_sync_0ulp() {
     assert_eq!(low_lux_stable_filter(&mut hist, 15.0), 6.0);
     assert_eq!(hist.len(), 10);
 
+    // Bit-exact equivalence of O4 (single-sum n < 10) vs reference two-sum implementation,
+    // including -0.0, accept, reject, and n == 10 wrap-around.
+    fn ref_low_lux(hist: &mut Vec<f64>, x: f64) -> f64 {
+        let n = hist.len();
+        if n == 0 {
+            hist.push(x);
+            return x;
+        }
+        let mut sum = 0.0f64;
+        for &v in hist.iter() {
+            sum = sum + v;
+        }
+        let mean = sum / (n as f64);
+        let accept = if mean >= 8.0 {
+            mean < 20.0 && (x - mean).abs() <= 8.0
+        } else {
+            (x - mean).abs() <= 10.0
+        };
+        if !accept {
+            hist.clear();
+            return x;
+        }
+        if n == 10 {
+            hist.remove(0);
+        }
+        hist.push(x);
+        let k = if n == 10 { 10 } else { n };
+        let mut out_sum = 0.0f64;
+        for &v in &hist[..k] {
+            out_sum = out_sum + v;
+        }
+        out_sum / (k as f64)
+    }
+    let seq = [
+        -0.0, 0.0, 1.25, 2.75, 4.1, 6.3, 8.9, 10.2, 11.4, 12.1, 13.5, 14.2, 15.0, 50.0, 3.0, 5.5,
+    ];
+    let mut h_opt = Vec::new();
+    let mut h_ref = Vec::new();
+    for &x in &seq {
+        assert_eq!(
+            low_lux_stable_filter(&mut h_opt, x).to_bits(),
+            ref_low_lux(&mut h_ref, x).to_bits()
+        );
+        assert_eq!(h_opt.len(), h_ref.len());
+    }
+
+    // CRC-32 table-driven bit-exact parity against IEEE standard vector and bitwise reference.
+    fn ref_crc32_bitwise(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    assert_eq!(cit_core::model_loader::crc32_ieee(b"123456789"), 0xCBF4_3926);
+    let mut prng = 0x1234_5678_9abc_def0u64;
+    let mut sample = [0u8; 513];
+    for b in &mut sample {
+        prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *b = (prng >> 56) as u8;
+    }
+    assert_eq!(
+        cit_core::model_loader::crc32_ieee(&sample),
+        ref_crc32_bitwise(&sample)
+    );
+
     // 2. updateArray (`20` §3) tie-breaking keeps first index
     let mut vals = vec![1.0, 2.0, 3.0];
     let mut cnts = vec![2, 2, 1];
@@ -762,7 +832,7 @@ fn bench_hotpaths_release() {
     let dt_cal = t3.elapsed();
 
     println!(
-        "BENCH: eval_white (orig col-major) = {:.2} us/call | eval_active_white (transposed) = {:.2} us/call ({:.2}x speedup)",
+        "BENCH: eval_white (orig col-major) = {:.2} us/call | eval_active_white (ReLU-sparse SAXPY) = {:.2} us/call ({:.2}x speedup)",
         dt_orig.as_secs_f64() * 1e6 / (n_mlp as f64),
         dt_fast.as_secs_f64() * 1e6 / (n_mlp as f64),
         dt_orig.as_secs_f64() / dt_fast.as_secs_f64(),
