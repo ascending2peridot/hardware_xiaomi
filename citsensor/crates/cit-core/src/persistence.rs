@@ -36,27 +36,27 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// Appends one line to a bounded FIFO log (`collisionData.txt`), keeping at most `max_lines`
-/// newest entries and persisting atomically.
+/// newest entries and persisting atomically without per-line `String` allocations.
 pub fn append_fifo_line(path: &Path, line: &str, max_lines: usize) -> io::Result<usize> {
     if max_lines == 0 {
         return Ok(0);
     }
     let clean = line.replace(['\r', '\n'], " ");
-    let mut lines: Vec<String> = match fs::read_to_string(path) {
-        Ok(content) => content.lines().map(ToOwned::to_owned).collect(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    lines.push(clean);
-    if lines.len() > max_lines {
-        let drop_n = lines.len() - max_lines;
-        lines.drain(0..drop_n);
-    }
-    let mut out = String::new();
-    for l in &lines {
+    let mut lines: Vec<&str> = existing.lines().collect();
+    lines.push(&clean);
+    let start = lines.len().saturating_sub(max_lines);
+    let kept = &lines[start..];
+    let total_bytes: usize = kept.iter().map(|l| l.len() + 1).sum();
+    let mut out = String::with_capacity(total_bytes);
+    for l in kept {
         out.push_str(l);
         out.push('\n');
     }
     write_atomic(path, out.as_bytes())?;
-    Ok(lines.len())
+    Ok(kept.len())
 }

@@ -3,8 +3,9 @@
 //! HIDL sensors, and sysfs so the daemon logic is 100% testable on host with fakes.
 
 use cit_core::config::PanelId;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_BACKLIGHT_DIR: &str = "/sys/class/backlight/panel0-backlight";
 pub const DEFAULT_MI_DISPLAY_DIR: &str = "/sys/class/mi_display/disp-DSI-0";
@@ -49,19 +50,32 @@ pub trait CitOps: Send + Sync {
     fn on_display_power_changed(&self, _screen_on: bool) {}
 }
 
+/// Reads a small ASCII integer from sysfs into a 32-byte stack buffer (zero heap allocations).
+fn read_sysfs_i32(path: &Path) -> Result<i32, i32> {
+    let mut f = File::open(path).map_err(|_| -5)?;
+    let mut buf = [0u8; 32];
+    let n = f.read(&mut buf).map_err(|_| -5)?;
+    let s = std::str::from_utf8(&buf[..n]).map_err(|_| -22)?;
+    s.trim().parse::<i32>().map_err(|_| -22)
+}
+
 /// Real Linux/Android sysfs + C++ bridge implementation of `CitOps`.
 pub struct AndroidCitOps {
-    pub backlight_dir: PathBuf,
-    pub mi_display_dir: PathBuf,
+    pub brightness_path: PathBuf,
+    pub max_brightness_path: PathBuf,
+    pub flatmode_path: PathBuf,
     pub hall_path: PathBuf,
     pub panel_id: PanelId,
 }
 
 impl Default for AndroidCitOps {
     fn default() -> Self {
+        let backlight_dir = Path::new(DEFAULT_BACKLIGHT_DIR);
+        let mi_display_dir = Path::new(DEFAULT_MI_DISPLAY_DIR);
         Self {
-            backlight_dir: PathBuf::from(DEFAULT_BACKLIGHT_DIR),
-            mi_display_dir: PathBuf::from(DEFAULT_MI_DISPLAY_DIR),
+            brightness_path: backlight_dir.join("brightness"),
+            max_brightness_path: backlight_dir.join("max_brightness"),
+            flatmode_path: mi_display_dir.join("flatmode_check"),
             hall_path: PathBuf::from(DEFAULT_HALL_INPUT_PATH),
             panel_id: PanelId::PanelB,
         }
@@ -78,14 +92,15 @@ impl CitOps for AndroidCitOps {
     }
 
     fn read_max_brightness(&self) -> Result<i32, i32> {
-        let p = self.backlight_dir.join("max_brightness");
-        let s = fs::read_to_string(p).map_err(|_| -5)?;
-        s.trim().parse::<i32>().map_err(|_| -22)
+        read_sysfs_i32(&self.max_brightness_path)
     }
 
     fn write_brightness(&self, value: i32) -> Result<(), i32> {
-        let p = self.backlight_dir.join("brightness");
-        fs::write(p, value.to_string()).map_err(|_| -5)
+        let mut buf = [0u8; 16];
+        let mut w = &mut buf[..];
+        let _ = std::io::Write::write_fmt(&mut w, format_args!("{value}"));
+        let written = 16 - w.len();
+        fs::write(&self.brightness_path, &buf[..written]).map_err(|_| -5)
     }
 
     fn read_panel_id(&self) -> PanelId {
@@ -117,13 +132,11 @@ impl CitOps for AndroidCitOps {
     }
 
     fn read_backlight(&self) -> Option<i32> {
-        let p = self.backlight_dir.join("brightness");
-        fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
+        read_sysfs_i32(&self.brightness_path).ok()
     }
 
     fn read_flatmode(&self) -> Option<i32> {
-        let p = self.mi_display_dir.join("flatmode_check");
-        fs::read_to_string(p).ok()?.trim().parse::<i32>().ok()
+        read_sysfs_i32(&self.flatmode_path).ok()
     }
 
     fn set_hidl_sensor_enabled(&self, enabled: bool) {

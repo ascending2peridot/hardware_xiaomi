@@ -43,17 +43,27 @@ pub fn calibrate_channels_2(
         out
     };
 
-    // Fast path: brightness rarely changes between consecutive samples.
+    // O(1) fast path: same bracket or immediate neighbor during smooth brightness ramps.
     let h = *hint;
-    if h >= 1 && h < n && rows_a[h - 1][0] < br && br <= rows_a[h][0] {
-        return interp_at(h);
+    if h >= 1 && h < n {
+        if rows_a[h - 1][0] < br && br <= rows_a[h][0] {
+            return interp_at(h);
+        }
+        if h + 1 < n && rows_a[h][0] < br && br <= rows_a[h + 1][0] {
+            *hint = h + 1;
+            return interp_at(h + 1);
+        }
+        if h >= 2 && rows_a[h - 2][0] < br && br <= rows_a[h - 1][0] {
+            *hint = h - 1;
+            return interp_at(h - 1);
+        }
     }
 
-    for i in 1..n {
-        if rows_a[i - 1][0] < br && br <= rows_a[i][0] {
-            *hint = i;
-            return interp_at(i);
-        }
+    // O(log N) binary search over monotonic brightness brackets.
+    let i = rows_a.partition_point(|row| row[0] < br);
+    if i >= 1 && i < n && rows_a[i - 1][0] < br && br <= rows_a[i][0] {
+        *hint = i;
+        return interp_at(i);
     }
 
     // Fallback: last calibration row.

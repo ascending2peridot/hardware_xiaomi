@@ -13,10 +13,15 @@ pub struct RgbParseResult {
     pub quadrants: [[f64; 3]; 4],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockQuad {
-    Uniform(u8),
-    Split,
+/// Contiguous horizontal pixel run within one ROI scanline sharing a single non-zero
+/// `(quad, weight)`. Precompiled in `RgbParser::new()` so the hot loop does a single
+/// strictly linear pass per scanline with zero `w == 0.0` checks and zero quadrant branches.
+#[derive(Debug, Clone, Copy)]
+struct RowRun {
+    x_start: u16,
+    x_end: u16,
+    quad: u8,
+    weight: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -32,19 +37,20 @@ pub struct RgbParser {
     pub cols: usize,
     pub roi_w: usize,
     pub roi_h: usize,
-    /// Flat row-major weight matrix (`rows * cols`).
-    weights: Box<[f64]>,
-    block_quad: Box<[BlockQuad]>,
+    /// CSR-encoded merged horizontal runs for every scanline `y_rel in 0..roi_h`.
+    row_runs: Box<[RowRun]>,
+    row_offsets: Box<[u16]>,
     /// Precomputed quadrant weight denominators (constant for fixed `cwbInfo` + `rings`).
     wsum: [f64; 4],
     cached_gamma: Option<f64>,
     lut: [f64; 256],
 }
 
-/// Builds the per-block weight matrix (`H x W`, `25 x 30` for default `cwbInfo`)
-/// from the three static ring tables (`outer`, `middle`, `inner`) and `cwbInfo` geometry.
-/// Matches `47-frida-weights.json` bit-for-bit (0 ULP across all 750 cells).
-pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<f64>>, &'static str> {
+/// Internal flat weight matrix builder avoiding `H` nested heap allocations in `RgbParser::new`.
+fn build_param_matrix_flat(
+    cwb: &CwbInfo,
+    rings: &RingWeights,
+) -> Result<(usize, usize, Vec<f64>), &'static str> {
     let r = &cwb.radius;
     let cx = cwb.center[0];
     let cy = cwb.center[1];
@@ -63,7 +69,7 @@ pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<
 
     let w = (total_w / b) as usize;
     let h = (total_h / b) as usize;
-    let mut mat = vec![vec![0.0f64; w]; h];
+    let mut mat = vec![0.0f64; h * w];
 
     let mx0 = ((cx - r[4] - x0) / b) as usize;
     let mx1 = ((cx + r[6] - x0) / b) as usize;
@@ -75,7 +81,6 @@ pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<
     let iy0 = ((cy - r[1] - y0) / b) as usize;
     let iy1 = ((cy + r[3] - y0) / b) as usize;
 
-    // Outer ring: step so = R14 / R12, divided by so^2.
     let so = (r[14] / b) as usize;
     let div_o = (so * so) as f64;
     let mut k = 0usize;
@@ -92,7 +97,7 @@ pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<
                 for dr in 0..so {
                     for dc in 0..so {
                         if row + dr < h && col + dc < w {
-                            mat[row + dr][col + dc] = val;
+                            mat[(row + dr) * w + (col + dc)] = val;
                         }
                     }
                 }
@@ -102,7 +107,6 @@ pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<
         row += so;
     }
 
-    // Middle ring: step sm = R13 / R12, divided by sm^2.
     let sm = (r[13] / b) as usize;
     let div_m = (sm * sm) as f64;
     k = 0;
@@ -119,7 +123,7 @@ pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<
                 for dr in 0..sm {
                     for dc in 0..sm {
                         if row + dr < h && col + dc < w {
-                            mat[row + dr][col + dc] = val;
+                            mat[(row + dr) * w + (col + dc)] = val;
                         }
                     }
                 }
@@ -129,26 +133,31 @@ pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<
         row += sm;
     }
 
-    // Inner box: 1x1 base blocks (divisor = (R12/R12)^2 = 1.0).
     k = 0;
     for row in iy0..iy1 {
         for col in ix0..ix1 {
             if k >= rings.inner.len() {
                 return Err("inner ring table too short");
             }
-            mat[row][col] = rings.inner[k];
+            mat[row * w + col] = rings.inner[k];
             k += 1;
         }
     }
 
-    Ok(mat)
+    Ok((h, w, mat))
+}
+
+/// Builds the per-block weight matrix (`H x W`, `25 x 30` for default `cwbInfo`)
+/// from the three static ring tables (`outer`, `middle`, `inner`) and `cwbInfo` geometry.
+/// Matches `47-frida-weights.json` bit-for-bit (0 ULP across all 750 cells).
+pub fn build_param_matrix(cwb: &CwbInfo, rings: &RingWeights) -> Result<Vec<Vec<f64>>, &'static str> {
+    let (h, w, flat) = build_param_matrix_flat(cwb, rings)?;
+    Ok(flat.chunks_exact(w).take(h).map(|r| r.to_vec()).collect())
 }
 
 impl RgbParser {
     pub fn new(cwb: &CwbInfo, rings: &RingWeights, max_brightness: i32) -> Result<Self, &'static str> {
-        let mat = build_param_matrix(cwb, rings)?;
-        let rows = mat.len();
-        let cols = mat.first().map_or(0, Vec::len);
+        let (rows, cols, weights) = build_param_matrix_flat(cwb, rings)?;
         let x0 = (cwb.center[0] - cwb.radius[8]) as usize;
         let y0 = (cwb.center[1] - cwb.radius[9]) as usize;
         let block_size = cwb.radius[12] as usize;
@@ -157,53 +166,55 @@ impl RgbParser {
         let cx = cwb.center[0] as usize;
         let cy = cwb.center[1] as usize;
 
-        let mut weights = Vec::with_capacity(rows * cols);
-        let mut block_quad = Vec::with_capacity(rows * cols);
+        if roi_w > u16::MAX as usize {
+            return Err("ROI width exceeds u16");
+        }
+
+        let mut row_runs: Vec<RowRun> = Vec::with_capacity(roi_h * 16);
+        let mut row_offsets: Vec<u16> = Vec::with_capacity(roi_h + 1);
         let mut wsum = [0.0f64; 4];
 
-        for (by, wrow) in mat.iter().enumerate() {
-            let y_start = y0 + by * block_size;
-            let y_end = y_start + block_size;
-            let all_bottom = (y_end - 1) <= cy;
-            let all_top = y_start > cy;
-            for (bx, &w) in wrow.iter().enumerate() {
-                let x_start = x0 + bx * block_size;
-                let x_end = x_start + block_size;
-                let all_left = (x_end - 1) <= cx;
-                let all_right = x_start > cx;
+        for y_rel in 0..roi_h {
+            row_offsets.push(u16::try_from(row_runs.len()).map_err(|_| "row_runs overflow")?);
+            let y_panel = y0 + y_rel;
+            let top = y_panel > cy;
+            let by = y_rel / block_size;
+            let row_w_base = by * cols;
+            let row_start_idx = row_runs.len();
 
-                let bq = match (all_left || all_right, all_bottom || all_top) {
-                    (true, true) => {
-                        let q = match (all_right, all_top) {
-                            (false, false) => 0u8,
-                            (true, true) => 1u8,
-                            (false, true) => 2u8,
-                            (true, false) => 3u8,
-                        };
-                        wsum[q as usize] += w * ((block_size * block_size) as f64);
-                        BlockQuad::Uniform(q)
-                    }
-                    _ => {
-                        for y in y_start..y_end {
-                            let top = y > cy;
-                            for x in x_start..x_end {
-                                let right = x > cx;
-                                let q = match (right, top) {
-                                    (false, false) => 0,
-                                    (true, true) => 1,
-                                    (false, true) => 2,
-                                    (true, false) => 3,
-                                };
-                                wsum[q] += w;
-                            }
-                        }
-                        BlockQuad::Split
-                    }
+            for x_rel in 0..roi_w {
+                let bx = x_rel / block_size;
+                let w = weights[row_w_base + bx];
+                if w == 0.0 {
+                    continue;
+                }
+                let right = (x0 + x_rel) > cx;
+                let q = match (right, top) {
+                    (false, false) => 0u8,
+                    (true, true) => 1u8,
+                    (false, true) => 2u8,
+                    (true, false) => 3u8,
                 };
-                weights.push(w);
-                block_quad.push(bq);
+                wsum[q as usize] += w;
+
+                let xr = x_rel as u16;
+                if row_runs.len() > row_start_idx {
+                    if let Some(last) = row_runs.last_mut() {
+                        if last.x_end == xr && last.quad == q && last.weight.to_bits() == w.to_bits() {
+                            last.x_end = xr + 1;
+                            continue;
+                        }
+                    }
+                }
+                row_runs.push(RowRun {
+                    x_start: xr,
+                    x_end: xr + 1,
+                    quad: q,
+                    weight: w,
+                });
             }
         }
+        row_offsets.push(u16::try_from(row_runs.len()).map_err(|_| "row_runs overflow")?);
 
         Ok(Self {
             center: cwb.center,
@@ -217,8 +228,8 @@ impl RgbParser {
             cols,
             roi_w,
             roi_h,
-            weights: weights.into_boxed_slice(),
-            block_quad: block_quad.into_boxed_slice(),
+            row_runs: row_runs.into_boxed_slice(),
+            row_offsets: row_offsets.into_boxed_slice(),
             wsum,
             cached_gamma: None,
             lut: [0.0f64; 256],
@@ -303,75 +314,42 @@ impl RgbParser {
 
         self.ensure_lut(brightness);
         let lut = &self.lut;
-        let b = self.block_size;
-        let cx = self.center[0] as usize;
-        let cy = self.center[1] as usize;
         let mut sum = [[0.0f64; 3]; 4];
 
-        for by in 0..self.rows {
-            let y_panel_start = self.y0 + by * b;
-            let y_local_start = local_y0 + by * b;
-            let row_idx_base = by * self.cols;
+        for y_rel in 0..self.roi_h {
+            let run_start = self.row_offsets[y_rel] as usize;
+            let run_end = self.row_offsets[y_rel + 1] as usize;
+            if run_start == run_end {
+                continue;
+            }
+            let row_base = (local_y0 + y_rel) * stride_bytes + local_x0 * channels;
+            let row_bytes = &buf[row_base..row_base + self.roi_w * channels];
 
-            for bx in 0..self.cols {
-                let idx = row_idx_base + bx;
-                let w = self.weights[idx];
-                if w == 0.0 {
-                    continue;
-                }
-                let x_local_start = local_x0 + bx * b;
-                match self.block_quad[idx] {
-                    BlockQuad::Uniform(q) => {
-                        let mut b0 = 0.0f64;
-                        let mut b1 = 0.0f64;
-                        let mut b2 = 0.0f64;
-                        for dy in 0..b {
-                            let row_off = (y_local_start + dy) * stride_bytes
-                                + x_local_start * channels;
-                            let row_slice = &buf[row_off..row_off + b * channels];
-                            if channels == 3 {
-                                for px in row_slice.chunks_exact(3) {
-                                    b0 += lut[px[0] as usize];
-                                    b1 += lut[px[1] as usize];
-                                    b2 += lut[px[2] as usize];
-                                }
-                            } else {
-                                for dx in 0..b {
-                                    let p = dx * channels;
-                                    b0 += lut[row_slice[p] as usize];
-                                    b1 += lut[row_slice[p + 1] as usize];
-                                    b2 += lut[row_slice[p + 2] as usize];
-                                }
-                            }
-                        }
-                        let qi = q as usize;
-                        sum[qi][0] += w * b0;
-                        sum[qi][1] += w * b1;
-                        sum[qi][2] += w * b2;
+            for run in &self.row_runs[run_start..run_end] {
+                let x0_b = (run.x_start as usize) * channels;
+                let x1_b = (run.x_end as usize) * channels;
+                let span = &row_bytes[x0_b..x1_b];
+                let mut r0 = 0.0f64;
+                let mut r1 = 0.0f64;
+                let mut r2 = 0.0f64;
+                if channels == 3 {
+                    for px in span.chunks_exact(3) {
+                        r0 += lut[px[0] as usize];
+                        r1 += lut[px[1] as usize];
+                        r2 += lut[px[2] as usize];
                     }
-                    BlockQuad::Split => {
-                        let x_panel_start = self.x0 + bx * b;
-                        for dy in 0..b {
-                            let top = (y_panel_start + dy) > cy;
-                            let row_off = (y_local_start + dy) * stride_bytes
-                                + x_local_start * channels;
-                            let row_slice = &buf[row_off..row_off + b * channels];
-                            for dx in 0..b {
-                                let right = (x_panel_start + dx) > cx;
-                                let q = match (right, top) {
-                                    (false, false) => 0,
-                                    (true, true) => 1,
-                                    (false, true) => 2,
-                                    (true, false) => 3,
-                                };
-                                let p = dx * channels;
-                                sum[q][0] += w * lut[row_slice[p] as usize];
-                                sum[q][1] += w * lut[row_slice[p + 1] as usize];
-                                sum[q][2] += w * lut[row_slice[p + 2] as usize];
-                            }
-                        }
+                } else {
+                    for px in span.chunks_exact(channels) {
+                        r0 += lut[px[0] as usize];
+                        r1 += lut[px[1] as usize];
+                        r2 += lut[px[2] as usize];
                     }
                 }
+                let qi = run.quad as usize;
+                let w = run.weight;
+                sum[qi][0] += w * r0;
+                sum[qi][1] += w * r1;
+                sum[qi][2] += w * r2;
             }
         }
 

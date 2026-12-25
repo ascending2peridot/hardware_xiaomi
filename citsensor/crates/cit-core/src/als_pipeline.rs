@@ -201,18 +201,36 @@ pub fn should_report_lux(last_reported: f32, new_lux: f32, gate_triggered: bool)
     diff > thresh
 }
 
+/// Ring-buffer `lowLuxStableFilter`: O(1) insertion without `copy_within`, reuses `mean`
+/// directly when `n < 10`, and sums in exact chronological order when full (0-ULP identical).
 #[inline]
-fn low_lux_stable_filter_inline(buf: &mut [f64; 10], len: &mut usize, x: f64) -> f64 {
+fn low_lux_stable_filter_inline(
+    buf: &mut [f64; 10],
+    head: &mut usize,
+    len: &mut usize,
+    x: f64,
+) -> f64 {
     let n = *len;
     if n == 0 {
         buf[0] = x;
+        *head = 0;
         *len = 1;
         return x;
     }
 
+    let h = *head;
     let mut sum = 0.0f64;
-    for &v in &buf[..n] {
-        sum = sum + v;
+    if h == 0 || n < 10 {
+        for &v in &buf[..n] {
+            sum = sum + v;
+        }
+    } else {
+        for &v in &buf[h..10] {
+            sum = sum + v;
+        }
+        for &v in &buf[..h] {
+            sum = sum + v;
+        }
     }
     let mean = sum / (n as f64);
 
@@ -223,48 +241,46 @@ fn low_lux_stable_filter_inline(buf: &mut [f64; 10], len: &mut usize, x: f64) ->
     };
 
     if !accept {
+        *head = 0;
         *len = 0;
         return x;
     }
 
-    if n == 10 {
-        buf.copy_within(1..10, 0);
-        buf[9] = x;
-    } else {
+    if n < 10 {
         buf[n] = x;
         *len = n + 1;
+        // Returns mean of the `n` previous items (excluding `x`), identical to `mean`.
+        return mean;
     }
 
-    let k = if n == 10 { 10 } else { n };
+    // Ring overwrite oldest slot at `head`, advance `head`, and sum oldest -> newest.
+    buf[h] = x;
+    let new_h = if h + 1 == 10 { 0 } else { h + 1 };
+    *head = new_h;
+
     let mut out_sum = 0.0f64;
-    for &v in &buf[..k] {
+    for &v in &buf[new_h..10] {
         out_sum = out_sum + v;
     }
-    out_sum / (k as f64)
+    for &v in &buf[..new_h] {
+        out_sum = out_sum + v;
+    }
+    out_sum / 10.0
 }
 
+/// O(1) FIFO ring equivalent of `updateArray` for 3 slots (mathematically identical to
+/// incrementing age counters and evicting the oldest with lowest-index tie-break).
 #[inline]
-fn update_array_inline(vals: &mut [f64; 3], cnts: &mut [i32; 3], len: &mut usize, x: f64) {
+fn update_array_inline(vals: &mut [f64; 3], next: &mut usize, len: &mut usize, x: f64) {
     let n = *len;
     if n < 3 {
         vals[n] = x;
-        cnts[n] = 0;
         *len = n + 1;
         return;
     }
-    for c in cnts.iter_mut() {
-        *c += 1;
-    }
-    let mut best_idx = 0usize;
-    let mut best_cnt = cnts[0];
-    for i in 1..3 {
-        if cnts[i] > best_cnt {
-            best_cnt = cnts[i];
-            best_idx = i;
-        }
-    }
-    vals[best_idx] = x;
-    cnts[best_idx] = 0;
+    let idx = *next;
+    vals[idx] = x;
+    *next = if idx == 2 { 0 } else { idx + 1 };
 }
 
 #[derive(Debug, Clone)]
@@ -274,9 +290,10 @@ pub struct AlsProcessorState {
     pub last_logged_cwb: [f32; 3],
     pub last_reported_lux: f32,
     low_lux_buf: [f64; 10],
+    low_lux_head: usize,
     low_lux_len: usize,
     recent_vals: [f64; 3],
-    recent_cnts: [i32; 3],
+    recent_next: usize,
     recent_len: usize,
     cali_row_hint: usize,
     pub has_logged_once: bool,
@@ -290,9 +307,10 @@ impl Default for AlsProcessorState {
             last_logged_cwb: [0.0; 3],
             last_reported_lux: -1.0,
             low_lux_buf: [0.0; 10],
+            low_lux_head: 0,
             low_lux_len: 0,
             recent_vals: [0.0; 3],
-            recent_cnts: [0; 3],
+            recent_next: 0,
             recent_len: 0,
             cali_row_hint: 1,
             has_logged_once: false,
@@ -304,7 +322,9 @@ impl AlsProcessorState {
     /// Mirrors `processSubClassData(0)`: clears filter/recent arrays and resets `last_reported_lux` to `-1.0`.
     pub fn reset_subclass_filters(&mut self) {
         self.recent_len = 0;
+        self.recent_next = 0;
         self.low_lux_len = 0;
+        self.low_lux_head = 0;
         self.last_reported_lux = -1.0;
     }
 }
@@ -388,24 +408,36 @@ fn finish_process_als(
         state.has_logged_once = true;
     }
 
-    let filtered_lux =
-        low_lux_stable_filter_inline(&mut state.low_lux_buf, &mut state.low_lux_len, raw_lux as f64);
+    let filtered_lux = low_lux_stable_filter_inline(
+        &mut state.low_lux_buf,
+        &mut state.low_lux_head,
+        &mut state.low_lux_len,
+        raw_lux as f64,
+    );
     update_array_inline(
         &mut state.recent_vals,
-        &mut state.recent_cnts,
+        &mut state.recent_next,
         &mut state.recent_len,
         filtered_lux,
     );
 
-    // Median-like 3-element selection (matches sorted middle/latest when <3).
+    // Median-of-3 via 3-compare sorting network (avoids generic slice::sort_by overhead).
     let output_lux = match state.recent_len {
         0 => filtered_lux as f32,
         1 => state.recent_vals[0] as f32,
         2 => ((state.recent_vals[0] + state.recent_vals[1]) * 0.5) as f32,
         _ => {
-            let mut s = state.recent_vals;
-            s.sort_by(|a, b| a.total_cmp(b));
-            s[1] as f32
+            let [mut a, mut b, mut c] = state.recent_vals;
+            if a.total_cmp(&b).is_gt() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            if b.total_cmp(&c).is_gt() {
+                std::mem::swap(&mut b, &mut c);
+            }
+            if a.total_cmp(&b).is_gt() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            b as f32
         }
     };
 

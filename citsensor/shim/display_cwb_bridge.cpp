@@ -43,7 +43,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <fstream>
 #include <memory>
 #include <numeric>
@@ -318,15 +317,12 @@ class DisplayCwbManager {
             cfg = display_config_;
             cb = callback_;
             mode_at_submit = mode_;
-            inflight_handles_.push_back(handle_id);
+            pushInflightLocked(handle_id);
         }
 
         auto rollback_inflight = [&]() {
             std::lock_guard<std::mutex> lock(mu_);
-            auto it = std::find(inflight_handles_.begin(), inflight_handles_.end(), handle_id);
-            if (it != inflight_handles_.end()) {
-                inflight_handles_.erase(it);
-            }
+            eraseInflightLocked(handle_id);
         };
 
         NativeHandle nh{};
@@ -380,7 +376,7 @@ class DisplayCwbManager {
         cwb_trigger_enabled_.store(screen_on);
         if (!screen_on) {
             // SDM tears down the CWB queue on PowerOff; release Gralloc DMA-BUF RAM immediately.
-            inflight_handles_.clear();
+            clearInflightLocked();
             if (buffers_allocated_) {
                 freeBuffersLocked();
                 ALOGI("Display OFF: freed %zu CWB Gralloc buffers (0 B DMA-BUF in standby)",
@@ -434,13 +430,9 @@ class DisplayCwbManager {
                 }
             }
             if (handle_id != 0) {
-                auto it = std::find(inflight_handles_.begin(), inflight_handles_.end(), handle_id);
-                if (it != inflight_handles_.end()) {
-                    inflight_handles_.erase(it);
-                }
-            } else if (!inflight_handles_.empty()) {
-                handle_id = inflight_handles_.front();
-                inflight_handles_.pop_front();
+                eraseInflightLocked(handle_id);
+            } else if (uint64_t front = popFrontInflightLocked(); front != 0) {
+                handle_id = front;
                 for (const auto& s : slots_) {
                     if (s && s->handle_id == handle_id) {
                         slot_ref = s;
@@ -572,7 +564,7 @@ class DisplayCwbManager {
         }
         display_config_.reset();
         callback_.reset();
-        inflight_handles_.clear();
+        clearInflightLocked();
         freeBuffersLocked();
         mapper_.clear();
         allocator_.reset();
@@ -588,7 +580,7 @@ class DisplayCwbManager {
         {
             std::lock_guard<std::mutex> lock(self->mu_);
             self->display_config_.reset();
-            self->inflight_handles_.clear();
+            self->clearInflightLocked();
             self->need_reconnect_ = true;
             self->ensureReconnectThreadLocked();
         }
@@ -638,7 +630,7 @@ class DisplayCwbManager {
         mode_ = CwbMode::FullPanel;
         roi_probe_pending_ = false;
         roi_consecutive_errors_ = 0;
-        inflight_handles_.clear();
+        clearInflightLocked();
         freeBuffersLocked();
         if (display_on_) {
             (void)allocateBuffersLocked();
@@ -810,12 +802,43 @@ class DisplayCwbManager {
         }
     }
 
+    void pushInflightLocked(uint64_t handle_id) {
+        if (inflight_count_ < kCwbSlotCount) {
+            inflight_handles_[inflight_count_++] = handle_id;
+        }
+    }
+
+    void eraseInflightLocked(uint64_t handle_id) {
+        for (size_t i = 0; i < inflight_count_; ++i) {
+            if (inflight_handles_[i] == handle_id) {
+                for (size_t j = i + 1; j < inflight_count_; ++j) {
+                    inflight_handles_[j - 1] = inflight_handles_[j];
+                }
+                --inflight_count_;
+                return;
+            }
+        }
+    }
+
+    uint64_t popFrontInflightLocked() {
+        if (inflight_count_ == 0) return 0;
+        const uint64_t front = inflight_handles_[0];
+        for (size_t j = 1; j < inflight_count_; ++j) {
+            inflight_handles_[j - 1] = inflight_handles_[j];
+        }
+        --inflight_count_;
+        return front;
+    }
+
+    void clearInflightLocked() { inflight_count_ = 0; }
+
     std::mutex mu_;
     std::mutex cb_mu_;
     cit_bridge_callbacks callbacks_{};
     std::atomic<bool> cwb_trigger_enabled_{true};
     std::atomic<bool> stop_reconn_{false};
-    std::deque<uint64_t> inflight_handles_;
+    std::array<uint64_t, kCwbSlotCount> inflight_handles_{};
+    size_t inflight_count_ = 0;
     bool initialized_ = false;
     bool display_on_ = true;
     bool buffers_allocated_ = false;

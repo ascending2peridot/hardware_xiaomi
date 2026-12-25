@@ -5,7 +5,8 @@
 
 use crate::config::PanelId;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 pub const WHITE_MODEL_MAGIC: &[u8; 8] = b"CITWMDL1";
@@ -34,40 +35,27 @@ pub struct MlpWeights {
     pub wo: Vec<f64>,
 }
 
-/// Cache-friendly row-major (`[out][in]`) MLP weights for the active physical panel only.
-/// Preserves exact `j = 0..in_dim` summation order (0-ULP identical to `MlpWeights`)
-/// while turning 256..1024 B strided reads into sequential L1 cache-line scans.
+/// Cache-friendly native `[in][out]` MLP weights for the active physical panel only.
+/// Used with ReLU-sparse SAXPY (`if h[j] == 0.0 { continue; }`) in `white_mlp.rs`, which:
+/// - preserves exact `j = 0..in_dim` summation order (0-ULP identical to `MlpWeights`),
+/// - skips ~40-65% of dead ReLU activations in layers 2 and 3,
+/// - breaks horizontal loop-carried dependencies so inner loops auto-vectorize cleanly (NEON),
+/// - requires zero transposition during file load.
 #[derive(Debug, Clone)]
-pub struct TransposedMlpWeights {
-    pub w1_t: Box<[f64]>, // [128][14]
+pub struct ActiveMlpWeights {
+    pub w1: Box<[f64]>, // [14][128]
     pub b1: [f64; 128],
-    pub w2_t: Box<[f64]>, // [64][128]
+    pub w2: Box<[f64]>, // [128][64]
     pub b2: [f64; 64],
-    pub w3_t: Box<[f64]>, // [32][64]
+    pub w3: Box<[f64]>, // [64][32]
     pub b3: [f64; 32],
     pub wo: [f64; 32],
 }
 
-impl TransposedMlpWeights {
+pub type TransposedMlpWeights = ActiveMlpWeights;
+
+impl ActiveMlpWeights {
     pub fn from_column_major(m: &MlpWeights) -> Self {
-        let mut w1_t = vec![0.0f64; MLP_W1_LEN];
-        for i in 0..128 {
-            for j in 0..14 {
-                w1_t[i * 14 + j] = m.w1[j * 128 + i];
-            }
-        }
-        let mut w2_t = vec![0.0f64; MLP_W2_LEN];
-        for i in 0..64 {
-            for j in 0..128 {
-                w2_t[i * 128 + j] = m.w2[j * 64 + i];
-            }
-        }
-        let mut w3_t = vec![0.0f64; MLP_W3_LEN];
-        for i in 0..32 {
-            for j in 0..64 {
-                w3_t[i * 64 + j] = m.w3[j * 32 + i];
-            }
-        }
         let mut b1 = [0.0f64; 128];
         b1.copy_from_slice(&m.b1);
         let mut b2 = [0.0f64; 64];
@@ -77,11 +65,11 @@ impl TransposedMlpWeights {
         let mut wo = [0.0f64; 32];
         wo.copy_from_slice(&m.wo);
         Self {
-            w1_t: w1_t.into_boxed_slice(),
+            w1: m.w1.clone().into_boxed_slice(),
             b1,
-            w2_t: w2_t.into_boxed_slice(),
+            w2: m.w2.clone().into_boxed_slice(),
             b2,
-            w3_t: w3_t.into_boxed_slice(),
+            w3: m.w3.clone().into_boxed_slice(),
             b3,
             wo,
         }
@@ -95,8 +83,8 @@ pub struct ActiveWhiteModel {
     pub mins: [f64; 14],
     pub span: [f64; 14], // maxs[i] - mins[i]
     pub alpha_beta: [f64; 4],
-    pub ch0: TransposedMlpWeights,
-    pub ch1: TransposedMlpWeights,
+    pub ch0: ActiveMlpWeights,
+    pub ch1: ActiveMlpWeights,
 }
 
 #[derive(Debug, Clone)]
@@ -190,16 +178,38 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ 0xedb8_8320
+            } else {
+                c >> 1
+            };
+            j += 1;
         }
+        table[i] = c;
+        i += 1;
     }
-    !crc
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+#[inline]
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ (b as u32)) & 0xff) as usize];
+    }
+    crc
+}
+
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_update(0xffff_ffffu32, data)
 }
 
 fn verify_header<'a>(bytes: &'a [u8], expected_magic: &[u8; 8]) -> Result<&'a [u8], ModelError> {
@@ -293,40 +303,17 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn read_transposed_matrix(
-        &mut self,
-        in_dim: usize,
-        out_dim: usize,
-    ) -> Result<Box<[f64]>, ModelError> {
-        let count = in_dim.checked_mul(out_dim).ok_or(ModelError::Truncated)?;
-        let byte_len = count.checked_mul(8).ok_or(ModelError::Truncated)?;
-        if self.pos + byte_len > self.buf.len() {
-            return Err(ModelError::Truncated);
-        }
-        let mut out = vec![0.0f64; count].into_boxed_slice();
-        let src = &self.buf[self.pos..self.pos + byte_len];
-        for j in 0..in_dim {
-            let row_base = j * out_dim;
-            for i in 0..out_dim {
-                let off = (row_base + i) * 8;
-                let v = f64::from_le_bytes(src[off..off + 8].try_into().unwrap());
-                if !v.is_finite() {
-                    return Err(ModelError::InvalidFloat);
-                }
-                out[i * in_dim + j] = v;
-            }
-        }
-        self.pos += byte_len;
-        Ok(out)
+    fn read_f64_boxed(&mut self, count: usize) -> Result<Box<[f64]>, ModelError> {
+        Ok(self.read_f64_vec(count)?.into_boxed_slice())
     }
 
-    fn read_transposed_mlp(&mut self) -> Result<TransposedMlpWeights, ModelError> {
-        Ok(TransposedMlpWeights {
-            w1_t: self.read_transposed_matrix(14, 128)?,
+    fn read_active_mlp(&mut self) -> Result<ActiveMlpWeights, ModelError> {
+        Ok(ActiveMlpWeights {
+            w1: self.read_f64_boxed(MLP_W1_LEN)?,
             b1: self.read_f64_array::<128>()?,
-            w2_t: self.read_transposed_matrix(128, 64)?,
+            w2: self.read_f64_boxed(MLP_W2_LEN)?,
             b2: self.read_f64_array::<64>()?,
-            w3_t: self.read_transposed_matrix(64, 32)?,
+            w3: self.read_f64_boxed(MLP_W3_LEN)?,
             b3: self.read_f64_array::<32>()?,
             wo: self.read_f64_array::<32>()?,
         })
@@ -414,15 +401,15 @@ pub fn load_active_white_model_bytes(
 
     let (maxs, alpha_beta, ch0, ch1) = match panel {
         PanelId::PanelB => {
-            let c0 = r.read_transposed_mlp()?;
-            let c1 = r.read_transposed_mlp()?;
+            let c0 = r.read_active_mlp()?;
+            let c1 = r.read_active_mlp()?;
             r.skip_f64s(SINGLE_MLP_FLOATS * 2)?;
             (maxs_panel_b, alpha_beta_b, c0, c1)
         }
         PanelId::PanelA => {
             r.skip_f64s(SINGLE_MLP_FLOATS * 2)?;
-            let c0 = r.read_transposed_mlp()?;
-            let c1 = r.read_transposed_mlp()?;
+            let c0 = r.read_active_mlp()?;
+            let c1 = r.read_active_mlp()?;
             (maxs_panel_a, alpha_beta_a, c0, c1)
         }
     };
@@ -449,12 +436,180 @@ pub fn load_active_white_model_bytes(
     })
 }
 
+struct StreamCrcReader<R: Read> {
+    inner: R,
+    crc: u32,
+    bytes_read: usize,
+}
+
+impl<R: Read> StreamCrcReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            crc: 0xffff_ffffu32,
+            bytes_read: 0,
+        }
+    }
+
+    fn read_exact_crc(&mut self, buf: &mut [u8]) -> Result<(), ModelError> {
+        self.inner
+            .read_exact(buf)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    ModelError::Truncated
+                } else {
+                    ModelError::Io(e.to_string())
+                }
+            })?;
+        self.crc = crc32_update(self.crc, buf);
+        self.bytes_read += buf.len();
+        Ok(())
+    }
+
+    fn read_f64_array<const N: usize>(&mut self) -> Result<[f64; N], ModelError> {
+        let mut raw = [0u8; 8];
+        let mut arr = [0.0f64; N];
+        for dst in &mut arr {
+            self.read_exact_crc(&mut raw)?;
+            let v = f64::from_le_bytes(raw);
+            if !v.is_finite() {
+                return Err(ModelError::InvalidFloat);
+            }
+            *dst = v;
+        }
+        Ok(arr)
+    }
+
+    fn read_f64_boxed(&mut self, count: usize) -> Result<Box<[f64]>, ModelError> {
+        let mut out = vec![0.0f64; count].into_boxed_slice();
+        let mut chunk = [0u8; 512]; // 64 f64s per read
+        let mut idx = 0usize;
+        while idx < count {
+            let take = (count - idx).min(chunk.len() / 8);
+            let slice = &mut chunk[..take * 8];
+            self.read_exact_crc(slice)?;
+            for (k, raw) in slice.chunks_exact(8).enumerate() {
+                let v = f64::from_le_bytes(raw.try_into().unwrap());
+                if !v.is_finite() {
+                    return Err(ModelError::InvalidFloat);
+                }
+                out[idx + k] = v;
+            }
+            idx += take;
+        }
+        Ok(out)
+    }
+
+    fn skip_f64s(&mut self, count: usize) -> Result<(), ModelError> {
+        let mut rem = count.checked_mul(8).ok_or(ModelError::Truncated)?;
+        let mut scratch = [0u8; 4096];
+        while rem > 0 {
+            let take = rem.min(scratch.len());
+            self.read_exact_crc(&mut scratch[..take])?;
+            rem -= take;
+        }
+        Ok(())
+    }
+
+    fn read_active_mlp(&mut self) -> Result<ActiveMlpWeights, ModelError> {
+        Ok(ActiveMlpWeights {
+            w1: self.read_f64_boxed(MLP_W1_LEN)?,
+            b1: self.read_f64_array::<128>()?,
+            w2: self.read_f64_boxed(MLP_W2_LEN)?,
+            b2: self.read_f64_array::<64>()?,
+            w3: self.read_f64_boxed(MLP_W3_LEN)?,
+            b3: self.read_f64_array::<32>()?,
+            wo: self.read_f64_array::<32>()?,
+        })
+    }
+
+    fn finish_and_verify(mut self, expected_len: usize, expected_crc: u32) -> Result<(), ModelError> {
+        let mut extra = [0u8; 1];
+        let extra_n = self
+            .inner
+            .read(&mut extra)
+            .map_err(|e| ModelError::Io(e.to_string()))?;
+        if extra_n != 0 || self.bytes_read != expected_len {
+            return Err(ModelError::LengthMismatch {
+                expected: expected_len,
+                actual: self.bytes_read + extra_n,
+            });
+        }
+        let actual_crc = !self.crc;
+        if actual_crc != expected_crc {
+            return Err(ModelError::ChecksumMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Streams `citsensor_white_model.bin` with a 4 KB `BufReader` while computing full-file CRC-32,
+/// allocating only the active panel's 2 MLPs (~197 KB) and avoiding a ~394 KB peak raw-file buffer.
 pub fn load_active_white_model_file(
     path: &Path,
     panel: PanelId,
 ) -> Result<ActiveWhiteModel, ModelError> {
-    let bytes = fs::read(path).map_err(|e| ModelError::Io(e.to_string()))?;
-    load_active_white_model_bytes(&bytes, panel)
+    let file = File::open(path).map_err(|e| ModelError::Io(e.to_string()))?;
+    let mut br = BufReader::with_capacity(4096, file);
+
+    let mut hdr = [0u8; HEADER_LEN];
+    br.read_exact(&mut hdr).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            ModelError::Truncated
+        } else {
+            ModelError::Io(e.to_string())
+        }
+    })?;
+    if &hdr[0..8] != WHITE_MODEL_MAGIC {
+        return Err(ModelError::BadMagic);
+    }
+    let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if version != MODEL_FORMAT_VERSION {
+        return Err(ModelError::UnsupportedVersion(version));
+    }
+    let payload_len = u32::from_le_bytes(hdr[16..20].try_into().unwrap()) as usize;
+    let expected_crc = u32::from_le_bytes(hdr[20..24].try_into().unwrap());
+
+    let mut r = StreamCrcReader::new(br);
+    let mins = r.read_f64_array::<14>()?;
+    let maxs_panel_b = r.read_f64_array::<14>()?;
+    let maxs_panel_a = r.read_f64_array::<14>()?;
+    let alpha_beta_b = r.read_f64_array::<4>()?;
+    let alpha_beta_a = r.read_f64_array::<4>()?;
+
+    let (maxs, alpha_beta, ch0, ch1) = match panel {
+        PanelId::PanelB => {
+            let c0 = r.read_active_mlp()?;
+            let c1 = r.read_active_mlp()?;
+            r.skip_f64s(SINGLE_MLP_FLOATS * 2)?;
+            (maxs_panel_b, alpha_beta_b, c0, c1)
+        }
+        PanelId::PanelA => {
+            r.skip_f64s(SINGLE_MLP_FLOATS * 2)?;
+            let c0 = r.read_active_mlp()?;
+            let c1 = r.read_active_mlp()?;
+            (maxs_panel_a, alpha_beta_a, c0, c1)
+        }
+    };
+
+    r.finish_and_verify(payload_len, expected_crc)?;
+
+    let mut span = [0.0f64; 14];
+    for i in 0..14 {
+        span[i] = maxs[i] - mins[i];
+    }
+
+    Ok(ActiveWhiteModel {
+        panel,
+        mins,
+        span,
+        alpha_beta,
+        ch0,
+        ch1,
+    })
 }
 
 pub fn load_rgb_geom_bytes(bytes: &[u8]) -> Result<RgbGeomTables, ModelError> {
