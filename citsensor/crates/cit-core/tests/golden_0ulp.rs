@@ -686,12 +686,18 @@ fn test_display_state_machine_and_cwb_q04_guard() {
     assert!(dm.should_drop_cwb_frame_at(200_000_000_000 + POST_SCREEN_ON_DROP_NS - 1));
     assert!(!dm.should_drop_cwb_frame_at(200_000_000_000 + POST_SCREEN_ON_DROP_NS));
 
-    // Event-driven set_lux gate (no heartbeat)
+    // Event-driven set_lux gate (no heartbeat + B1 exact no-op suppression)
     assert!(should_report_lux(-1.0, 10.0, false));
     assert!(!should_report_lux(63.75, 63.85, false));
     assert!(should_report_lux(63.75, 63.85, true));
     assert!(should_report_lux(63.75, 66.0, false));
     assert!(!should_report_lux(10.0, f32::NAN, true));
+    // B1: bit-identical value is suppressed even when gate_triggered == true
+    assert!(!should_report_lux(10.0, 10.0, true));
+    assert!(should_report_lux(10.0, 10.0001, true));
+    // Preserves +0.0 vs -0.0 wire distinction
+    assert!(should_report_lux(0.0, -0.0, true));
+    assert!(!should_report_lux(0.0, 0.0, true));
 
     // Q-04 double-buffer in-flight invariant
     let mut tr = CwbTracker::new(&[17, 18]);

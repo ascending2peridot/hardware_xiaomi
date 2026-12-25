@@ -50,6 +50,8 @@ struct QshQueueState {
     /// Coalesced latest-wins lux value (overwrites any stale pending lux).
     latest_lux: Option<f32>,
     coalesced_lux_count: u64,
+    /// True only while `qsh_io` is blocked in `cv.wait()` (B6: avoids spurious `notify_one` futex wake).
+    worker_waiting: bool,
     shutdown: bool,
 }
 
@@ -79,6 +81,9 @@ impl QshWorkerHandle {
                 let mut lux_err_count: u64 = 0;
                 let mut last_err_log: Option<Instant> = None;
                 let mut last_err_logged_count: u64 = 0;
+                let mut bl_err_count: u64 = 0;
+                let mut last_bl_err_log: Option<Instant> = None;
+                let mut last_bl_err_logged_count: u64 = 0;
 
                 let (mu, cv) = &*state_bg;
                 loop {
@@ -94,7 +99,9 @@ impl QshWorkerHandle {
                             && guard.latest_lux.is_none()
                             && !guard.shutdown
                         {
+                            guard.worker_waiting = true;
                             guard = cv.wait(guard).unwrap();
+                            guard.worker_waiting = false;
                         }
                         if let Some(bl) = guard.pending_backlight.take() {
                             NextCmd::Backlight(bl)
@@ -117,8 +124,21 @@ impl QshWorkerHandle {
                                 );
                             }
                             Err(e) => {
-                                let ep = transport.transport_info().unwrap_or_default();
-                                cit_warn!("qsh_io: set_backlight({bl_state}) error: {e} {ep}");
+                                bl_err_count += 1;
+                                let now = Instant::now();
+                                let should_log = is_verbose()
+                                    || last_bl_err_log.map_or(true, |t| {
+                                        now.duration_since(t) >= QSH_TELEMETRY_INTERVAL
+                                    });
+                                if should_log {
+                                    let delta = bl_err_count - last_bl_err_logged_count;
+                                    let ep = transport.transport_info().unwrap_or_default();
+                                    cit_warn!(
+                                        "qsh_io: set_backlight({bl_state}) error: {e} err_total={bl_err_count} (+{delta}) {ep}"
+                                    );
+                                    last_bl_err_log = Some(now);
+                                    last_bl_err_logged_count = bl_err_count;
+                                }
                             }
                         },
                         NextCmd::Lux(lux) => match transport.set_lux(lux) {
@@ -175,11 +195,16 @@ impl QshWorkerHandle {
         if guard.shutdown {
             return false;
         }
-        if guard.latest_lux.is_some() {
+        if let Some(prev) = guard.latest_lux {
             guard.coalesced_lux_count += 1;
+            if prev.to_bits() == lux.to_bits() {
+                return true;
+            }
         }
         guard.latest_lux = Some(lux);
-        cv.notify_one();
+        if guard.worker_waiting {
+            cv.notify_one();
+        }
         true
     }
 
@@ -189,12 +214,16 @@ impl QshWorkerHandle {
         if guard.shutdown {
             return false;
         }
-        guard.pending_backlight = Some(state);
         if state == 0 {
-            // Drop any pending stale lux when turning the display OFF.
+            // Always drop any pending stale lux when turning the display OFF.
             guard.latest_lux = None;
+        } else if guard.pending_backlight == Some(state) {
+            return true;
         }
-        cv.notify_one();
+        guard.pending_backlight = Some(state);
+        if guard.worker_waiting {
+            cv.notify_one();
+        }
         true
     }
 }
@@ -631,6 +660,7 @@ pub fn spawn_cwb_dump_worker(
         .spawn(move || {
             cit_info!("cwb_dump: thread started (SCHED_OTHER, coalescing)");
             let skip_throttle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+            let submit_err_throttle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
             let mut first_submit_logged = false;
 
             while let Ok(mut req) = rx.recv() {
@@ -649,10 +679,12 @@ pub fn spawn_cwb_dump_worker(
                 match acquired {
                     Ok(Some((slot, hid))) => {
                         if let Err(err) = ops.submit_cwb_buffer(hid) {
-                            cit_warn!(
-                                "cwb_dump: submit_cwb_buffer(slot={slot}, handle={hid}) failed: {err}"
-                            );
                             let now_ns = ops.monotonic_time_ns();
+                            if let Some(sup) = submit_err_throttle.check(now_ns) {
+                                cit_warn!(
+                                    "cwb_dump: submit_cwb_buffer(slot={slot}, handle={hid}) failed: {err} (suppressed={sup})"
+                                );
+                            }
                             let mut eng = pipeline.lock().unwrap();
                             eng.on_cwb_error(Some(hid), now_ns);
                         } else if !first_submit_logged {
@@ -771,22 +803,22 @@ pub fn spawn_display_info_worker(
 
             // Open event-driven `/dev/mi_display/disp_feature` BEFORE seeding initial sysfs state
             // so no transition between sysfs read and poll() can be missed.
-            let monitor = match DispFeatureMonitor::open(DEFAULT_DISP_FEATURE_PATH, MI_DISP_PRIMARY)
-            {
-                Ok(mon) => {
-                    *waker_bg.lock().unwrap() = Some(mon.waker());
-                    cit_info!(
-                        "DisplayInfo: event-driven {DEFAULT_DISP_FEATURE_PATH} active (nice={WORKER_NICE_LEVEL}, 0 idle wakeups)"
-                    );
-                    Some(mon)
-                }
-                Err(e) => {
-                    cit_warn!(
-                        "DisplayInfo: {DEFAULT_DISP_FEATURE_PATH} unavailable ({e}); using adaptive slow sysfs fallback"
-                    );
-                    None
-                }
-            };
+            let mut monitor =
+                match DispFeatureMonitor::open(DEFAULT_DISP_FEATURE_PATH, MI_DISP_PRIMARY) {
+                    Ok(mon) => {
+                        *waker_bg.lock().unwrap() = Some(mon.waker());
+                        cit_info!(
+                            "DisplayInfo: event-driven {DEFAULT_DISP_FEATURE_PATH} active (nice={WORKER_NICE_LEVEL}, 0 idle wakeups)"
+                        );
+                        Some(mon)
+                    }
+                    Err(e) => {
+                        cit_warn!(
+                            "DisplayInfo: {DEFAULT_DISP_FEATURE_PATH} unavailable ({e}); using adaptive slow sysfs fallback with periodic recovery"
+                        );
+                        None
+                    }
+                };
 
             // Seed initial display state once from sysfs.
             let init_br = ops.read_backlight();
@@ -813,41 +845,52 @@ pub fn spawn_display_info_worker(
                 apply_flatmode(flat, &mut last_flat);
             }
 
-            if let Some(mon) = monitor {
-                let mut buf = [0u8; 1024];
-                while !stop_bg.load(Ordering::Relaxed) {
-                    match mon.wait_and_dispatch(&mut buf, |ev| match ev {
-                        DispFeatureEvent::Power(p) => {
-                            apply_power(p, last_br, &mut last_power);
-                        }
-                        DispFeatureEvent::Brightness(br) => {
-                            let inferred_power = if br > 0 { 1 } else { 0 };
-                            if last_power != Some(inferred_power) {
-                                apply_power(inferred_power, Some(br), &mut last_power);
+            // B5: bounded-backoff recovery (5s -> 10s -> 30s -> 60s) from sysfs fallback back to
+            // event-driven `poll(-1)` without ever altering the 200ms ON / 1000ms OFF fallback UX.
+            const REOPEN_BACKOFF_SECS: [u64; 4] = [5, 10, 30, 60];
+            let mut reopen_step: usize = 0;
+            let mut next_reopen = Instant::now() + Duration::from_secs(REOPEN_BACKOFF_SECS[0]);
+            let mut buf = [0u8; 1024];
+
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Some(mon) = monitor.take() {
+                    let mut fatal_err = false;
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        match mon.wait_and_dispatch(&mut buf, |ev| match ev {
+                            DispFeatureEvent::Power(p) => {
+                                apply_power(p, last_br, &mut last_power);
                             }
-                            apply_brightness(br, &mut last_br);
-                        }
-                        DispFeatureEvent::BrightnessClone(_) => {}
-                        DispFeatureEvent::FlatMode(flat) => {
-                            apply_flatmode(flat, &mut last_flat);
-                        }
-                    }) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            cit_warn!("DisplayInfo: disp_feature poll/read error ({e}); switching to slow fallback");
-                            break;
+                            DispFeatureEvent::Brightness(br) => {
+                                let inferred_power = if br > 0 { 1 } else { 0 };
+                                if last_power != Some(inferred_power) {
+                                    apply_power(inferred_power, Some(br), &mut last_power);
+                                }
+                                apply_brightness(br, &mut last_br);
+                            }
+                            DispFeatureEvent::BrightnessClone(_) => {}
+                            DispFeatureEvent::FlatMode(flat) => {
+                                apply_flatmode(flat, &mut last_flat);
+                            }
+                        }) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                cit_warn!("DisplayInfo: disp_feature poll/read error ({e}); switching to slow fallback with recovery");
+                                fatal_err = true;
+                                break;
+                            }
                         }
                     }
+                    *waker_bg.lock().unwrap() = None;
+                    if stop_bg.load(Ordering::Relaxed) || !fatal_err {
+                        break;
+                    }
+                    reopen_step = 0;
+                    next_reopen = Instant::now() + Duration::from_secs(REOPEN_BACKOFF_SECS[0]);
                 }
-                *waker_bg.lock().unwrap() = None;
-                if stop_bg.load(Ordering::Relaxed) {
-                    return;
-                }
-            }
 
-            // Adaptive slow fallback (200 ms screen-on / 1000 ms screen-off).
-            while !stop_bg.load(Ordering::Relaxed) {
+                // Adaptive slow fallback (200 ms screen-on / 1000 ms screen-off) with bounded-backoff
+                // recovery back to event-driven `disp_feature`.
                 if let Some(br) = ops.read_backlight() {
                     let power = if br > 0 { 1 } else { 0 };
                     apply_power(power, Some(br), &mut last_power);
@@ -856,6 +899,35 @@ pub fn spawn_display_info_worker(
                 if let Some(flat) = ops.read_flatmode() {
                     apply_flatmode(flat, &mut last_flat);
                 }
+
+                if Instant::now() >= next_reopen {
+                    match DispFeatureMonitor::open(DEFAULT_DISP_FEATURE_PATH, MI_DISP_PRIMARY) {
+                        Ok(mon) => {
+                            *waker_bg.lock().unwrap() = Some(mon.waker());
+                            cit_info!(
+                                "DisplayInfo: recovered event-driven {DEFAULT_DISP_FEATURE_PATH} (0 idle wakeups)"
+                            );
+                            reopen_step = 0;
+                            // Sync sysfs once right after reopening so no edge is missed.
+                            if let Some(br) = ops.read_backlight() {
+                                let power = if br > 0 { 1 } else { 0 };
+                                apply_power(power, Some(br), &mut last_power);
+                                apply_brightness(br, &mut last_br);
+                            }
+                            if let Some(flat) = ops.read_flatmode() {
+                                apply_flatmode(flat, &mut last_flat);
+                            }
+                            monitor = Some(mon);
+                            continue;
+                        }
+                        Err(_) => {
+                            reopen_step = (reopen_step + 1).min(REOPEN_BACKOFF_SECS.len() - 1);
+                            next_reopen = Instant::now()
+                                + Duration::from_secs(REOPEN_BACKOFF_SECS[reopen_step]);
+                        }
+                    }
+                }
+
                 let sleep_ms = if last_power == Some(1) { 200 } else { 1000 };
                 thread::sleep(Duration::from_millis(sleep_ms));
             }

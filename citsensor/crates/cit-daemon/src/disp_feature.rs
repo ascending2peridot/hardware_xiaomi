@@ -18,6 +18,18 @@ pub const MI_DISP_EVENT_BRIGHTNESS_CLONE: u32 = 5;
 pub const MI_DISP_EVENT_51_BRIGHTNESS: u32 = 6;
 pub const MI_DISP_EVENT_FLAT_MODE: u32 = 12;
 
+/// Kernel `disp_feature` events subscribed by the daemon.
+/// Excludes `MI_DISP_EVENT_BRIGHTNESS_CLONE` (B2: unused by clean-room worker, avoids
+/// wasted kernel `kzalloc` and wakeups when external writers touch `brightness_clone`).
+/// Keeps both `BACKLIGHT` and `51_BRIGHTNESS` because `DISP_FEATURE_HBM_BACKLIGHT` updates
+/// call `dsi_panel_update_backlight` directly without emitting `MI_DISP_EVENT_BACKLIGHT`.
+pub const REGISTERED_DISP_EVENTS: [u32; 4] = [
+    MI_DISP_EVENT_POWER,
+    MI_DISP_EVENT_BACKLIGHT,
+    MI_DISP_EVENT_51_BRIGHTNESS,
+    MI_DISP_EVENT_FLAT_MODE,
+];
+
 /// `SDE_MODE_DPMS_ON` / `MI_DISP_POWER_ON` == 0; LP1 (1), LP2 (2), OFF (5) are non-active.
 pub const MI_DISP_POWER_ON: u32 = 0;
 
@@ -148,15 +160,8 @@ impl DispFeatureMonitor {
             return Err(io::Error::last_os_error());
         }
 
-        let events = [
-            MI_DISP_EVENT_POWER,
-            MI_DISP_EVENT_BACKLIGHT,
-            MI_DISP_EVENT_BRIGHTNESS_CLONE,
-            MI_DISP_EVENT_51_BRIGHTNESS,
-            MI_DISP_EVENT_FLAT_MODE,
-        ];
         let mut registered_any = false;
-        for ev in events {
+        for ev in REGISTERED_DISP_EVENTS {
             let req = DispEventReq {
                 flag: 0,
                 disp_id,

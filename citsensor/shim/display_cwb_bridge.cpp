@@ -90,6 +90,27 @@ constexpr uint32_t kRgb888PixelAlign = 256;  // SDM RGB_888 requires (w * h) % 2
 constexpr int32_t kPrimaryQtiDisplayId = 1;  // `04` §8: mRequestDisplayId 0 -> IDisplayConfig disp 1
 constexpr uint64_t kBackoffMinMs = 100;
 constexpr uint64_t kBackoffMaxMs = 5000;
+constexpr uint64_t kErrorLogThrottleNs = 60ULL * 1000000000ULL;
+
+// Lock-free error log rate limiter (B4): emits first occurrence immediately, then at most
+// once per `kErrorLogThrottleNs` while counting suppressed repeats.
+struct ErrorLogThrottle {
+    std::atomic<uint64_t> last_ns{0};
+    std::atomic<uint64_t> suppressed{0};
+
+    bool check(uint64_t now_ns, uint64_t& out_suppressed) {
+        const uint64_t ts = (now_ns == 0) ? 1ULL : now_ns;
+        uint64_t prev = last_ns.load(std::memory_order_relaxed);
+        if (prev == 0 || (ts > prev && (ts - prev) >= kErrorLogThrottleNs)) {
+            if (last_ns.compare_exchange_strong(prev, ts, std::memory_order_relaxed)) {
+                out_suppressed = suppressed.exchange(0, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        suppressed.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+};
 
 uint64_t boot_time_ns() {
     struct timespec ts {};
@@ -208,6 +229,8 @@ class DisplayCwbManager {
         if (!cbs) return -22;
         std::lock_guard<std::mutex> lock(cb_mu_);
         callbacks_ = *cbs;
+        sensor_ud_.store(cbs->user_data, std::memory_order_relaxed);
+        sensor_cb_.store(cbs->on_sensor_sample, std::memory_order_release);
         return 0;
     }
 
@@ -222,14 +245,11 @@ class DisplayCwbManager {
     }
 
     void invokeSensorSample(float ch0, float ch1, float ch2, float ch3, uint64_t ts_ns) {
-        cit_sensor_sample_cb fn = nullptr;
-        void* ud = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(cb_mu_);
-            fn = callbacks_.on_sensor_sample;
-            ud = callbacks_.user_data;
-        }
+        // Lock-free hotpath read (B7): `registerCallbacks` publishes `sensor_ud_` before
+        // `sensor_cb_` with release semantics.
+        cit_sensor_sample_cb fn = sensor_cb_.load(std::memory_order_acquire);
         if (fn) {
+            void* ud = sensor_ud_.load(std::memory_order_relaxed);
             fn(ch0, ch1, ch2, ch3, ts_ns, ud);
         }
     }
@@ -350,10 +370,13 @@ class DisplayCwbManager {
             cfg->setCWBOutputBuffer(cb, kPrimaryQtiDisplayId, roi, /*postProcessed=*/true, nh);
         if (!st.isOk()) {
             rollback_inflight();
-            ALOGW("IDisplayConfig::setCWBOutputBuffer(handle=%llu, mode=%s) failed: %s",
-                  static_cast<unsigned long long>(handle_id),
-                  (mode_at_submit == CwbMode::RoiCompact) ? "ROI" : "FULL",
-                  st.getDescription().c_str());
+            uint64_t sup = 0;
+            if (submit_err_throttle_.check(boot_time_ns(), sup)) {
+                ALOGW("IDisplayConfig::setCWBOutputBuffer(handle=%llu, mode=%s, suppressed=%llu) failed: %s",
+                      static_cast<unsigned long long>(handle_id),
+                      (mode_at_submit == CwbMode::RoiCompact) ? "ROI" : "FULL",
+                      static_cast<unsigned long long>(sup), st.getDescription().c_str());
+            }
             if (mode_at_submit == CwbMode::RoiCompact) {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (display_on_ && mode_ == CwbMode::RoiCompact) {
@@ -443,9 +466,13 @@ class DisplayCwbManager {
         }
 
         if (error != 0) {
-            ALOGW("notifyCWBBufferDone reported error=%d for handle=%llu (mode=%s)", error,
-                  static_cast<unsigned long long>(handle_id),
-                  (slot_mode == CwbMode::RoiCompact) ? "ROI" : "FULL");
+            uint64_t sup = 0;
+            if (done_err_throttle_.check(boot_time_ns(), sup)) {
+                ALOGW("notifyCWBBufferDone reported error=%d for handle=%llu (mode=%s, suppressed=%llu)",
+                      error, static_cast<unsigned long long>(handle_id),
+                      (slot_mode == CwbMode::RoiCompact) ? "ROI" : "FULL",
+                      static_cast<unsigned long long>(sup));
+            }
             if (slot_mode == CwbMode::RoiCompact) {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (display_on_ && mode_ == CwbMode::RoiCompact) {
@@ -477,9 +504,13 @@ class DisplayCwbManager {
             (slot_mode != CwbMode::RoiCompact ||
              ((slot_ref->width * slot_ref->height) % kRgb888PixelAlign == 0));
         if (!geom_ok) {
-            ALOGW("CWB geometry check failed: origin=(%u,%u) %ux%u stride=%u roi=[%u,%u,%u,%u]",
-                  slot_ref->origin_x, slot_ref->origin_y, slot_ref->width, slot_ref->height,
-                  slot_ref->stride_pixels, rx0, ry0, rw, rh);
+            uint64_t sup = 0;
+            if (geom_err_throttle_.check(boot_time_ns(), sup)) {
+                ALOGW("CWB geometry check failed: origin=(%u,%u) %ux%u stride=%u roi=[%u,%u,%u,%u] suppressed=%llu",
+                      slot_ref->origin_x, slot_ref->origin_y, slot_ref->width, slot_ref->height,
+                      slot_ref->stride_pixels, rx0, ry0, rw, rh,
+                      static_cast<unsigned long long>(sup));
+            }
             if (slot_mode == CwbMode::RoiCompact) {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (display_on_ && mode_ == CwbMode::RoiCompact) {
@@ -510,9 +541,12 @@ class DisplayCwbManager {
                 mapped = data;
             });
         if (!ret.isOk() || lock_err != Error::NONE || mapped == nullptr) {
-            ALOGW("IMapper::lock failed for handle=%llu (ret=%d err=%d mapped=%p)",
-                  static_cast<unsigned long long>(handle_id), ret.isOk(),
-                  static_cast<int>(lock_err), mapped);
+            uint64_t sup = 0;
+            if (lock_err_throttle_.check(boot_time_ns(), sup)) {
+                ALOGW("IMapper::lock failed for handle=%llu (ret=%d err=%d mapped=%p suppressed=%llu)",
+                      static_cast<unsigned long long>(handle_id), ret.isOk(),
+                      static_cast<int>(lock_err), mapped, static_cast<unsigned long long>(sup));
+            }
             if (slot_mode == CwbMode::RoiCompact) {
                 std::lock_guard<std::mutex> lock(mu_);
                 if (display_on_ && mode_ == CwbMode::RoiCompact) {
@@ -835,6 +869,12 @@ class DisplayCwbManager {
     std::mutex mu_;
     std::mutex cb_mu_;
     cit_bridge_callbacks callbacks_{};
+    std::atomic<cit_sensor_sample_cb> sensor_cb_{nullptr};
+    std::atomic<void*> sensor_ud_{nullptr};
+    ErrorLogThrottle submit_err_throttle_;
+    ErrorLogThrottle done_err_throttle_;
+    ErrorLogThrottle geom_err_throttle_;
+    ErrorLogThrottle lock_err_throttle_;
     std::atomic<bool> cwb_trigger_enabled_{true};
     std::atomic<bool> stop_reconn_{false};
     std::array<uint64_t, kCwbSlotCount> inflight_handles_{};

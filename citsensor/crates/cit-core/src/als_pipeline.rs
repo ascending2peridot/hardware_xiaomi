@@ -188,14 +188,22 @@ pub fn build_input_data(
 }
 
 /// Event-driven lux reporting gate (no heartbeat): reports on first sample after boot/screen-on,
-/// when the 5% `gate_triggered` condition fires, or when `output_lux` diverges meaningfully from
-/// the last lux sent to ADSP.
+/// when the 5% `gate_triggered` condition fires (only if `f32` bits actually changed), or when
+/// `output_lux` diverges meaningfully from the last lux sent to ADSP.
 #[inline]
 pub fn should_report_lux(last_reported: f32, new_lux: f32, gate_triggered: bool) -> bool {
     if !new_lux.is_finite() {
         return false;
     }
-    if last_reported < 0.0 || gate_triggered {
+    if last_reported < 0.0 {
+        return true;
+    }
+    // Exact no-op suppression (B1): ADSP already holds this exact bit pattern
+    // (compares bits to preserve +0.0 vs -0.0 on the QMI wire).
+    if new_lux.to_bits() == last_reported.to_bits() {
+        return false;
+    }
+    if gate_triggered {
         return true;
     }
     let diff = (new_lux - last_reported).abs();

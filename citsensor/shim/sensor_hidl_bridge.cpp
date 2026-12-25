@@ -126,7 +126,8 @@ class HidlSensorBridge {
             const float ch1 = e.u.vec4.y;
             const float ch2 = e.u.vec4.z;
             const float ch3 = e.u.vec4.w;
-            if (!first_event_logged_.exchange(true)) {
+            if (!first_event_logged_.load(std::memory_order_relaxed) &&
+                !first_event_logged_.exchange(true, std::memory_order_relaxed)) {
                 ALOGI("HIDL first sensor event: vec4=[%.2f, %.2f, %.2f, %.2f] ts=%lld", ch0, ch1,
                       ch2, ch3, static_cast<long long>(e.timestamp));
             }

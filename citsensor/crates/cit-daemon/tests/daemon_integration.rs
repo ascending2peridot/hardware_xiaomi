@@ -14,8 +14,9 @@ use cit_daemon::aidl_service::{
     LOCAL_CFG_CHANNEL_COEF, LOCAL_CFG_CHANNEL_SCALE,
 };
 use cit_daemon::disp_feature::{
-    parse_disp_events, DispFeatureEvent, MI_DISP_EVENT_51_BRIGHTNESS, MI_DISP_EVENT_FLAT_MODE,
-    MI_DISP_EVENT_POWER,
+    parse_disp_events, DispFeatureEvent, MI_DISP_EVENT_51_BRIGHTNESS, MI_DISP_EVENT_BACKLIGHT,
+    MI_DISP_EVENT_BRIGHTNESS_CLONE, MI_DISP_EVENT_FLAT_MODE, MI_DISP_EVENT_POWER,
+    REGISTERED_DISP_EVENTS,
 };
 use cit_daemon::ffi::{
     cit_rs_calibrate, cit_rs_channel_calibrate, cit_rs_collect_data, cit_rs_enable_log,
@@ -375,6 +376,16 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
         .unwrap();
     assert_eq!(qsh.lux_log.lock().unwrap().len(), 1);
 
+    // B1: >5% change in unused raw channel 2 triggers `gate_triggered = true` while keeping
+    // `output_lux` bit-identical -> must NOT emit duplicate QMI `SetLux` to ADSP.
+    let out_b1 = engine
+        .on_sensor_sample(&svc, 269, 1000, [14905.264, 1947.3684, 250.0, 1024.0], &mut qsh)
+        .unwrap()
+        .unwrap();
+    assert!(out_b1.gate_triggered);
+    assert_eq!(out_b1.output_lux.to_bits(), out.output_lux.to_bits());
+    assert_eq!(qsh.lux_log.lock().unwrap().len(), 1);
+
     // 4. Screen OFF (1 -> 0) disables CWB trigger, sends set_backlight(0), disables HIDL sensor,
     //    notifies Gralloc power-off, clears in-flight state, and short-circuits sensor samples.
     engine
@@ -390,7 +401,7 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
         .unwrap()
         .is_none());
 
-    // 5. Async `qsh_io` worker delivers commands without blocking caller.
+    // 5. Async `qsh_io` worker delivers commands without blocking caller (including B6 waiter gating).
     let rec = RecordingQsh::default();
     let lux_log = rec.lux_log.clone();
     let bl_log = rec.backlight_log.clone();
@@ -399,9 +410,12 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
         assert!(worker.send_backlight_nonblocking(1));
         assert!(worker.send_lux_nonblocking(42.5));
         thread::sleep(Duration::from_millis(20));
+        assert!(worker.send_lux_nonblocking(55.0));
+        assert!(worker.send_backlight_nonblocking(0));
+        thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(*bl_log.lock().unwrap(), vec![1]);
-    assert_eq!(*lux_log.lock().unwrap(), vec![42.5]);
+    assert_eq!(*bl_log.lock().unwrap(), vec![1, 0]);
+    assert_eq!(lux_log.lock().unwrap()[0], 42.5);
 }
 
 static TEST_RUNTIME_LOCK: Mutex<()> = Mutex::new(());
@@ -516,6 +530,14 @@ fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
 
 #[test]
 fn test_disp_feature_event_parser_and_strided_roi_validation() {
+    // B2: `MI_DISP_EVENT_BRIGHTNESS_CLONE` is NOT subscribed in the kernel ioctl list,
+    // while POWER, BACKLIGHT, 51_BRIGHTNESS (for HBM updates), and FLAT_MODE remain subscribed.
+    assert!(!REGISTERED_DISP_EVENTS.contains(&MI_DISP_EVENT_BRIGHTNESS_CLONE));
+    assert!(REGISTERED_DISP_EVENTS.contains(&MI_DISP_EVENT_POWER));
+    assert!(REGISTERED_DISP_EVENTS.contains(&MI_DISP_EVENT_BACKLIGHT));
+    assert!(REGISTERED_DISP_EVENTS.contains(&MI_DISP_EVENT_51_BRIGHTNESS));
+    assert!(REGISTERED_DISP_EVENTS.contains(&MI_DISP_EVENT_FLAT_MODE));
+
     // Build packed kernel `struct disp_event_resp` records (12 B header + 4 B u32 payload):
     // 1. Primary display POWER = 0 (MI_DISP_POWER_ON -> logical 1)
     // 2. Primary display 51_BRIGHTNESS = 584

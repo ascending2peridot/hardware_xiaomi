@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 static CWB_DONE_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+static CWB_ERR_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
+static CWB_PARSE_ERR_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
 static ALS_LUX_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
 static ALS_SKIP_THROTTLE: LogThrottle = LogThrottle::new(DEFAULT_TELEMETRY_INTERVAL_NS);
 static FIRST_SENSOR_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -294,10 +296,12 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done_ex(
     let total_bytes = match row_pixels.checked_mul(h).and_then(|px| px.checked_mul(3)) {
         Some(n) if n > 0 && !rgb_data.is_null() && stride >= width => n,
         _ => {
-            cit_warn!(
-                "on_cwb_done(handle={handle_id}) invalid buffer ptr/dims ({width}x{height} stride={stride} origin={origin_x},{origin_y})"
-            );
             let now_ns = rt.ops.monotonic_time_ns();
+            if let Some(sup) = CWB_PARSE_ERR_THROTTLE.check(now_ns) {
+                cit_warn!(
+                    "on_cwb_done(handle={handle_id}) invalid buffer ptr/dims ({width}x{height} stride={stride} origin={origin_x},{origin_y} suppressed={sup})"
+                );
+            }
             rt.pipeline.lock().unwrap().on_cwb_error(Some(handle_id), now_ns);
             return ERR_INVAL;
         }
@@ -311,7 +315,10 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done_ex(
         match eng.begin_cwb_done(handle_id, rt.ops.as_ref()) {
             Ok(v) => v,
             Err(e) => {
-                cit_warn!("on_cwb_done(handle={handle_id}) tracker error: {e}");
+                let now_ns = rt.ops.monotonic_time_ns();
+                if let Some(sup) = CWB_PARSE_ERR_THROTTLE.check(now_ns) {
+                    cit_warn!("on_cwb_done(handle={handle_id}) tracker error: {e} (suppressed={sup})");
+                }
                 return ERR_INVAL;
             }
         }
@@ -350,7 +357,12 @@ pub unsafe extern "C" fn cit_rs_on_cwb_done_ex(
             0
         }
         Err(e) => {
-            cit_warn!("on_cwb_done(handle={handle_id}) parse/validation error: {e}");
+            let now_ns = rt.ops.monotonic_time_ns();
+            if let Some(sup) = CWB_PARSE_ERR_THROTTLE.check(now_ns) {
+                cit_warn!(
+                    "on_cwb_done(handle={handle_id}) parse/validation error: {e} (suppressed={sup})"
+                );
+            }
             ERR_INVAL
         }
     }
@@ -389,8 +401,10 @@ pub unsafe extern "C" fn cit_rs_on_cwb_error(
     let Some(rt) = current_runtime() else {
         return;
     };
-    cit_warn!("on_cwb_error(handle={handle_id}, err={err_code})");
     let now_ns = rt.ops.monotonic_time_ns();
+    if let Some(sup) = CWB_ERR_THROTTLE.check(now_ns) {
+        cit_warn!("on_cwb_error(handle={handle_id}, err={err_code}, suppressed={sup})");
+    }
     let hid = if handle_id == 0 { None } else { Some(handle_id) };
     rt.pipeline.lock().unwrap().on_cwb_error(hid, now_ns);
 }
