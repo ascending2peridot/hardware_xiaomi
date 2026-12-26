@@ -15,8 +15,8 @@
 
 use crate::ops::CitOps;
 use crate::{cit_debug, cit_info, cit_warn};
-use cit_core::config::{LightSensorCali, LightSensorConfig};
-use cit_core::hall::HallReader;
+use als_cwb_core::config::{LightSensorCali, LightSensorConfig};
+use als_cwb_core::hall::HallReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, RwLock};

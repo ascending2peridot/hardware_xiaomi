@@ -3,20 +3,20 @@
 //! Deliberately does NOT install SIGSEGV/SIGFPE `_exit(0)` masks (F6 security fix)
 //! so crashes produce standard Android tombstones.
 
-use cit_core::config::{als_config_filename, parse_light_sensor_cali, parse_light_sensor_config, PanelId};
-use cit_core::model_loader::{load_active_white_model_file, load_rgb_geom_file, ActiveWhiteModel};
-use cit_core::rgb_parse::RgbParser;
-use cit_daemon::aidl_service::{CitServiceCore, RuntimeConfigSnapshot};
-use cit_daemon::ffi::{self, DaemonRuntime};
-use cit_daemon::ops::AndroidCitOps;
-use cit_daemon::workers::{
+use als_cwb_core::config::{als_config_filename, parse_light_sensor_cali, parse_light_sensor_config, PanelId};
+use als_cwb_core::model_loader::{load_active_white_model_file, load_rgb_geom_file, ActiveWhiteModel};
+use als_cwb_core::rgb_parse::RgbParser;
+use als_cwb_daemon::aidl_service::{CitServiceCore, RuntimeConfigSnapshot};
+use als_cwb_daemon::ffi::{self, DaemonRuntime};
+use als_cwb_daemon::ops::AndroidCitOps;
+use als_cwb_daemon::workers::{
     spawn_cwb_dump_worker, spawn_display_info_worker, NoopQshDispatcher, PipelineEngine,
     QshDispatcher, QshWorkerHandle,
 };
-use cit_daemon::{cit_error, cit_info, cit_warn};
-use cit_qsh::proto::Suid;
-use cit_qsh::qrtr::QrtrSocket;
-use cit_qsh::transport::QshClient;
+use als_cwb_daemon::{cit_error, cit_info, cit_warn};
+use als_cwb_qsh::proto::Suid;
+use als_cwb_qsh::qrtr::QrtrSocket;
+use als_cwb_qsh::transport::QshClient;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -24,8 +24,8 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const ODM_SENSOR_CONFIG_DIR: &str = "/odm/etc/sensors/config";
 const PERSIST_CALI_PATH: &str = "/mnt/vendor/persist/sensors/lightSensorCali.json";
-const WHITE_MODEL_FILE: &str = "citsensor_white_model.bin";
-const RGB_GEOM_FILE: &str = "citsensor_rgb_geom.bin";
+const WHITE_MODEL_FILE: &str = "als_cwb_white_model.bin";
+const RGB_GEOM_FILE: &str = "als_cwb_rgb_geom.bin";
 
 fn load_runtime_assets(
     cfg_dir: &Path,

@@ -15,15 +15,15 @@ use crate::disp_feature::{
 use crate::log::{is_verbose, LogThrottle, DEFAULT_TELEMETRY_INTERVAL_NS};
 use crate::ops::CitOps;
 use crate::{cit_debug, cit_info, cit_warn};
-use cit_core::als_pipeline::{
+use als_cwb_core::als_pipeline::{
     build_input_data, process_als_active, should_report_lux, AlsProcessorState, ProcessOutput,
 };
-use cit_core::config::PanelId;
-use cit_core::cwb_tracker::{CwbAcquireError, CwbTracker};
-use cit_core::display_state::{DisplayAction, DisplayStateMachine};
-use cit_core::model_loader::{ActiveWhiteModel, RgbGeomTables, WhiteModels};
-use cit_core::rgb_parse::{RgbParseResult, RgbParser};
-use cit_qsh::transport::{QshTransport, TransportError};
+use als_cwb_core::config::PanelId;
+use als_cwb_core::cwb_tracker::{CwbAcquireError, CwbTracker};
+use als_cwb_core::display_state::{DisplayAction, DisplayStateMachine};
+use als_cwb_core::model_loader::{ActiveWhiteModel, RgbGeomTables, WhiteModels};
+use als_cwb_core::rgb_parse::{RgbParseResult, RgbParser};
+use als_cwb_qsh::transport::{QshTransport, TransportError};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};

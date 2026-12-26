@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cit-core",
-    "crates/cit-qsh",
-    "crates/cit-daemon",
+    "crates/als-cwb-core",
+    "crates/als-cwb-qsh",
+    "crates/als-cwb-daemon",
 ]
 
 [workspace.package]

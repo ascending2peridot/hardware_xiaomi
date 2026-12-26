@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Byte-for-byte wire replay tests against real POCO F6 captures (`92`, `94`, `96`, `103`, `106`).
 
-use cit_qsh::mock::MockQrtr;
-use cit_qsh::proto::{
+use als_cwb_qsh::mock::MockQrtr;
+use als_cwb_qsh::proto::{
     decode_oem_config_event, encode_oem_config_request, encode_oem_config_request_into,
     OemConfigCmd, Suid, OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID,
 };
-use cit_qsh::qmi::{
+use als_cwb_qsh::qmi::{
     decode_sns_client_report_ind, decode_sns_client_resp, encode_sns_client_req,
     encode_sns_client_req_into, TlvIter,
 };
-use cit_qsh::qrtr::{QrtrAddr, QrtrCtrlPkt, QRTR_TYPE_DEL_SERVER, QRTR_TYPE_NEW_LOOKUP, SNS_CLIENT_SVC_ID};
-use cit_qsh::transport::{QshClient, QshTransport, TransportError};
+use als_cwb_qsh::qrtr::{QrtrAddr, QrtrCtrlPkt, QRTR_TYPE_DEL_SERVER, QRTR_TYPE_NEW_LOOKUP, SNS_CLIENT_SVC_ID};
+use als_cwb_qsh::transport::{QshClient, QshTransport, TransportError};
 use std::time::Duration;
 
 fn unhex(s: &str) -> Vec<u8> {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Loader for compact binary board model files (`citsensor_white_model.bin` and
-//! `citsensor_rgb_geom.bin`) installed under `/odm/etc/sensors/config/`.
+//! Loader for compact binary board model files (`als_cwb_white_model.bin` and
+//! `als_cwb_rgb_geom.bin`) installed under `/odm/etc/sensors/config/`.
 //! Performs magic, version, length, and IEEE CRC-32 verification.
 
 use crate::config::PanelId;
@@ -546,7 +546,7 @@ impl<R: Read> StreamCrcReader<R> {
     }
 }
 
-/// Streams `citsensor_white_model.bin` with a 4 KB `BufReader` while computing full-file CRC-32,
+/// Streams `als_cwb_white_model.bin` with a 4 KB `BufReader` while computing full-file CRC-32,
 /// allocating only the active panel's 2 MLPs (~197 KB) and avoiding a ~394 KB peak raw-file buffer.
 pub fn load_active_white_model_file(
     path: &Path,

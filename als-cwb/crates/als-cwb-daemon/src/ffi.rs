@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Encapsulated FFI boundary between Rust (`CitServiceCore` + `PipelineEngine`) and
-//! `libcit_bridge.a` (clean-room NDK AIDL server, QTI DisplayConfig/Gralloc, HIDL SensorService).
+//! `libals_cwb_bridge.a` (clean-room NDK AIDL server, QTI DisplayConfig/Gralloc, HIDL SensorService).
 //!
 //! Exports all 16 `cit_rs_*` C ABI functions invoked by `shim/aidl_ndk_fallback.cpp` and the
 //! 4 `cit_bridge_callbacks` C callbacks invoked by `display_cwb_bridge.cpp` and

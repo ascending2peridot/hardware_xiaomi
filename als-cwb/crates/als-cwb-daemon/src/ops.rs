@@ -2,7 +2,7 @@
 //! Platform abstraction trait (`CitOps`) isolating Android/QTI Display, Gralloc,
 //! HIDL sensors, and sysfs so the daemon logic is 100% testable on host with fakes.
 
-use cit_core::config::PanelId;
+use als_cwb_core::config::PanelId;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};

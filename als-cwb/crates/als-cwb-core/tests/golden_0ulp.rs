@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Golden 0-ULP verification suite for `cit-core` against runtime evidences.
 
-use cit_core::als_pipeline::{
+use als_cwb_core::als_pipeline::{
     brightness_sync_check, build_input_data, low_lux_stable_filter, process_als,
     process_als_active, should_report_lux, update_array, AlsProcessorState, BrightnessSyncState,
 };
-use cit_core::calibrate_lut::{calibrate_channels, calibrate_channels_2};
-use cit_core::config::{
+use als_cwb_core::calibrate_lut::{calibrate_channels, calibrate_channels_2};
+use als_cwb_core::config::{
     als_config_filename, parse_light_sensor_cali, parse_light_sensor_config, PanelId,
 };
-use cit_core::cwb_tracker::{CwbAcquireError, CwbTracker};
-use cit_core::display_state::{DisplayAction, DisplayStateMachine, POST_SCREEN_ON_DROP_NS};
-use cit_core::hall::{extract_hall_value, HallReader, InputEvent, EV_SW, SW_LID};
-use cit_core::json::{self, JsonValue};
-use cit_core::model_loader::{
+use als_cwb_core::cwb_tracker::{CwbAcquireError, CwbTracker};
+use als_cwb_core::display_state::{DisplayAction, DisplayStateMachine, POST_SCREEN_ON_DROP_NS};
+use als_cwb_core::hall::{extract_hall_value, HallReader, InputEvent, EV_SW, SW_LID};
+use als_cwb_core::json::{self, JsonValue};
+use als_cwb_core::model_loader::{
     load_active_white_model_file, load_rgb_geom_bytes, load_rgb_geom_file, load_white_models_bytes,
     load_white_models_file, ModelError,
 };
-use cit_core::persistence::{append_fifo_line, write_atomic, MAX_COLLISION_LINES};
-use cit_core::rgb_parse::{build_param_matrix, RgbParser};
-use cit_core::white_mlp::{eval_active_white, eval_white};
+use als_cwb_core::persistence::{append_fifo_line, write_atomic, MAX_COLLISION_LINES};
+use als_cwb_core::rgb_parse::{build_param_matrix, RgbParser};
+use als_cwb_core::white_mlp::{eval_active_white, eval_white};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -38,7 +38,7 @@ fn evid(name: &str) -> PathBuf {
 
 fn peridot_model(name: &str) -> PathBuf {
     repo_root()
-        .join("device/xiaomi/peridot/configs/citsensor")
+        .join("device/xiaomi/peridot/configs/als-cwb")
         .join(name)
 }
 
@@ -82,7 +82,7 @@ fn gunzip_file(path: &Path) -> Vec<u8> {
 
 #[test]
 fn test_model_loader_integrity_and_tamper_detection() {
-    let white_bytes = fs::read(peridot_model("citsensor_white_model.bin")).unwrap();
+    let white_bytes = fs::read(peridot_model("als_cwb_white_model.bin")).unwrap();
     let models = load_white_models_bytes(&white_bytes).unwrap();
     assert_eq!(models.maxs_panel_b[2], 113170.7982);
     assert_eq!(models.maxs_panel_a[2], 342801.2643);
@@ -95,7 +95,7 @@ fn test_model_loader_integrity_and_tamper_detection() {
         Err(ModelError::ChecksumMismatch { .. })
     ));
 
-    let geom_bytes = fs::read(peridot_model("citsensor_rgb_geom.bin")).unwrap();
+    let geom_bytes = fs::read(peridot_model("als_cwb_rgb_geom.bin")).unwrap();
     let geom = load_rgb_geom_bytes(&geom_bytes).unwrap();
     assert_eq!(geom.panel_b.outer.len(), 14);
     assert_eq!(geom.panel_b.middle.len(), 84);
@@ -131,7 +131,7 @@ fn test_configs_parse_real_device_files() {
 
 #[test]
 fn test_white_mlp_53_vectors_0ulp_both_panels() {
-    let model_path = peridot_model("citsensor_white_model.bin");
+    let model_path = peridot_model("als_cwb_white_model.bin");
     let models = load_white_models_file(&model_path).unwrap();
     let active_b = load_active_white_model_file(&model_path, PanelId::PanelB).unwrap();
     let active_a = load_active_white_model_file(&model_path, PanelId::PanelA).unwrap();
@@ -202,7 +202,7 @@ fn test_get_param_matrix_and_parse_rgb_state5_0ulp() {
     )
     .unwrap();
     let cfg = parse_light_sensor_config(&cfg_str).unwrap();
-    let geom = load_rgb_geom_file(&peridot_model("citsensor_rgb_geom.bin")).unwrap();
+    let geom = load_rgb_geom_file(&peridot_model("als_cwb_rgb_geom.bin")).unwrap();
 
     // 1. Verify getParamMatrix matches 47-frida-weights.json at 0 ULP across all 750 cells.
     let mat = build_param_matrix(&cfg.cwb_info, &geom.panel_b).unwrap();
@@ -286,9 +286,9 @@ fn test_calibrate_channels_and_process_live_and_synthetic_0ulp() {
     .unwrap();
     let cali = parse_light_sensor_cali(&fs::read_to_string(evid("107-lightSensorCali.json")).unwrap())
         .unwrap();
-    let models = load_white_models_file(&peridot_model("citsensor_white_model.bin")).unwrap();
+    let models = load_white_models_file(&peridot_model("als_cwb_white_model.bin")).unwrap();
     let active_b =
-        load_active_white_model_file(&peridot_model("citsensor_white_model.bin"), PanelId::PanelB)
+        load_active_white_model_file(&peridot_model("als_cwb_white_model.bin"), PanelId::PanelB)
             .unwrap();
     let mut cal_hint = 1usize;
 
@@ -542,7 +542,7 @@ fn test_low_lux_filter_update_array_and_brightness_sync_0ulp() {
         }
         !crc
     }
-    assert_eq!(cit_core::model_loader::crc32_ieee(b"123456789"), 0xCBF4_3926);
+    assert_eq!(als_cwb_core::model_loader::crc32_ieee(b"123456789"), 0xCBF4_3926);
     let mut prng = 0x1234_5678_9abc_def0u64;
     let mut sample = [0u8; 513];
     for b in &mut sample {
@@ -550,7 +550,7 @@ fn test_low_lux_filter_update_array_and_brightness_sync_0ulp() {
         *b = (prng >> 56) as u8;
     }
     assert_eq!(
-        cit_core::model_loader::crc32_ieee(&sample),
+        als_cwb_core::model_loader::crc32_ieee(&sample),
         ref_crc32_bitwise(&sample)
     );
 
@@ -782,10 +782,10 @@ fn bench_hotpaths_release() {
     .unwrap();
     let cali = parse_light_sensor_cali(&fs::read_to_string(evid("107-lightSensorCali.json")).unwrap())
         .unwrap();
-    let model_path = peridot_model("citsensor_white_model.bin");
+    let model_path = peridot_model("als_cwb_white_model.bin");
     let models = load_white_models_file(&model_path).unwrap();
     let active_b = load_active_white_model_file(&model_path, PanelId::PanelB).unwrap();
-    let geom = load_rgb_geom_file(&peridot_model("citsensor_rgb_geom.bin")).unwrap();
+    let geom = load_rgb_geom_file(&peridot_model("als_cwb_rgb_geom.bin")).unwrap();
     let mut parser = RgbParser::new(&cfg.cwb_info, &geom.panel_b, 2047).unwrap();
     let roi = gunzip_file(&evid("46-roi-same.bin.gz"));
 

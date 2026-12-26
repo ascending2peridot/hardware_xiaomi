@@ -4,28 +4,28 @@
 //! - Explicit `-ENOTSUP (-95)` enforcement for F6 / darkcal methods
 //! - Full pipeline: DisplayInfo -> CWB double-buffer (Q-04) -> parseRgbData -> White_test -> process -> QSH set_lux
 
-use cit_core::config::{parse_light_sensor_cali, parse_light_sensor_config, PanelId};
-use cit_core::cwb_tracker::CwbAcquireError;
-use cit_core::hall::{InputEvent, EV_SW, SW_LID};
-use cit_core::model_loader::{load_rgb_geom_file, load_white_models_file};
-use cit_core::persistence::write_atomic;
-use cit_daemon::aidl_service::{
+use als_cwb_core::config::{parse_light_sensor_cali, parse_light_sensor_config, PanelId};
+use als_cwb_core::cwb_tracker::CwbAcquireError;
+use als_cwb_core::hall::{InputEvent, EV_SW, SW_LID};
+use als_cwb_core::model_loader::{load_rgb_geom_file, load_white_models_file};
+use als_cwb_core::persistence::write_atomic;
+use als_cwb_daemon::aidl_service::{
     CitServiceCore, CwbDumpRequest, RuntimeConfigSnapshot, ERR_INVAL, ERR_NOT_SUP, ERR_OK,
     LOCAL_CFG_CHANNEL_COEF, LOCAL_CFG_CHANNEL_SCALE,
 };
-use cit_daemon::disp_feature::{
+use als_cwb_daemon::disp_feature::{
     parse_disp_events, DispFeatureEvent, MI_DISP_EVENT_51_BRIGHTNESS, MI_DISP_EVENT_BACKLIGHT,
     MI_DISP_EVENT_BRIGHTNESS_CLONE, MI_DISP_EVENT_FLAT_MODE, MI_DISP_EVENT_POWER,
     REGISTERED_DISP_EVENTS,
 };
-use cit_daemon::ffi::{
+use als_cwb_daemon::ffi::{
     cit_rs_on_cwb_done, cit_rs_on_cwb_done_ex, cit_rs_on_cwb_error, cit_rs_on_display_info,
     cit_rs_on_sensor_sample, clear_runtime, install_runtime, DaemonRuntime,
 };
-use cit_daemon::ops::CitOps;
-use cit_daemon::workers::{spawn_cwb_dump_worker, PipelineEngine, QshWorkerHandle};
-use cit_qsh::proto::{OemConfigEvent, Suid, OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID};
-use cit_qsh::transport::{OemAck, QshTransport, TransportError};
+use als_cwb_daemon::ops::CitOps;
+use als_cwb_daemon::workers::{spawn_cwb_dump_worker, PipelineEngine, QshWorkerHandle};
+use als_cwb_qsh::proto::{OemConfigEvent, Suid, OEM_CMD_SET_BACKLIGHT, OEM_CMD_SET_LUX, OEM_CONFIG_EVENT_MSG_ID};
+use als_cwb_qsh::transport::{OemAck, QshTransport, TransportError};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -279,12 +279,12 @@ fn test_end_to_end_pipeline_with_real_roi_and_q04_guard() {
 
     let models = Arc::new(
         load_white_models_file(
-            &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_white_model.bin"),
+            &repo_root().join("device/xiaomi/peridot/configs/als-cwb/als_cwb_white_model.bin"),
         )
         .unwrap(),
     );
     let geom = load_rgb_geom_file(
-        &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_rgb_geom.bin"),
+        &repo_root().join("device/xiaomi/peridot/configs/als-cwb/als_cwb_rgb_geom.bin"),
     )
     .unwrap();
 
@@ -425,12 +425,12 @@ fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
 
     let models = Arc::new(
         load_white_models_file(
-            &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_white_model.bin"),
+            &repo_root().join("device/xiaomi/peridot/configs/als-cwb/als_cwb_white_model.bin"),
         )
         .unwrap(),
     );
     let geom = load_rgb_geom_file(
-        &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_rgb_geom.bin"),
+        &repo_root().join("device/xiaomi/peridot/configs/als-cwb/als_cwb_rgb_geom.bin"),
     )
     .unwrap();
 
@@ -559,12 +559,12 @@ fn test_disp_feature_event_parser_and_strided_roi_validation() {
     let svc = Arc::new(CitServiceCore::new(ops.clone(), load_real_snapshot(), cwb_tx));
     let models = Arc::new(
         load_white_models_file(
-            &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_white_model.bin"),
+            &repo_root().join("device/xiaomi/peridot/configs/als-cwb/als_cwb_white_model.bin"),
         )
         .unwrap(),
     );
     let geom = load_rgb_geom_file(
-        &repo_root().join("device/xiaomi/peridot/configs/citsensor/citsensor_rgb_geom.bin"),
+        &repo_root().join("device/xiaomi/peridot/configs/als-cwb/als_cwb_rgb_geom.bin"),
     )
     .unwrap();
     let engine = Arc::new(Mutex::new(
