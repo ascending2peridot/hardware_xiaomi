@@ -514,14 +514,28 @@ fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
             std::ptr::null_mut(),
         );
         cit_rs_on_sensor_sample(14905.264, 1947.3684, 19.0, 1024.0, 2_000_000, std::ptr::null_mut());
-        // Also exercise error callback path cleanly.
-        cit_rs_on_cwb_error(18, -5, std::ptr::null_mut());
     }
     thread::sleep(Duration::from_millis(30));
 
     assert_eq!(*bl_log.lock().unwrap(), vec![1]);
     assert_eq!(lux_log.lock().unwrap().len(), 1);
     assert!(lux_log.lock().unwrap()[0] > 0.0 && lux_log.lock().unwrap()[0].is_finite());
+
+    // Sample-driven auto-trigger should have submitted handle 18 after slot 17 completed.
+    assert_eq!(*ops.submitted_handles.lock().unwrap(), vec![17, 18]);
+
+    // While handle 18 is still in flight, another sensor sample must not submit a duplicate.
+    unsafe {
+        cit_rs_on_sensor_sample(14905.264, 1947.3684, 19.0, 1024.0, 3_000_000, std::ptr::null_mut());
+    }
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(*ops.submitted_handles.lock().unwrap(), vec![17, 18]);
+
+    // Also exercise error callback path cleanly on the in-flight handle 18.
+    unsafe {
+        cit_rs_on_cwb_error(18, -5, std::ptr::null_mut());
+    }
+    thread::sleep(Duration::from_millis(10));
 
     clear_runtime();
     drop(svc);

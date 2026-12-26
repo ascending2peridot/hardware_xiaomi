@@ -241,6 +241,15 @@ impl CitServiceCore {
         ERR_OK
     }
 
+    /// Enqueues a non-blocking sample-driven CWB capture request (used with OSS display
+    /// composer when `libclient2slpi.notifier.so` is absent).
+    pub fn request_auto_cwb(&self, brightness: i32) {
+        let _ = self.cwb_tx.try_send(CwbDumpRequest {
+            brightness,
+            force: false,
+        });
+    }
+
     /// Tx 10: `enableCitSensorServiceLog(boolean enable)`
     pub fn enable_log(&self, enable: bool) {
         self.verbose_log.store(enable, Ordering::Relaxed);

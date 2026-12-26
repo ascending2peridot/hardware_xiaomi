@@ -444,6 +444,7 @@ pub unsafe extern "C" fn cit_rs_on_sensor_sample(
         return;
     }
     let br = eng.effective_brightness(rt.ops.as_ref());
+    let should_auto_cwb = eng.cwb.in_flight_count() == 0;
     let has_cwb = eng.last_rgb.is_some();
     if !FIRST_SENSOR_LOGGED.swap(true, Ordering::Relaxed) {
         let has_cali = rt.service.snapshot().cali.is_some();
@@ -471,6 +472,10 @@ pub unsafe extern "C" fn cit_rs_on_sensor_sample(
                 );
             }
         }
+    }
+    drop(eng);
+    if should_auto_cwb {
+        rt.service.request_auto_cwb(br);
     }
 }
 
