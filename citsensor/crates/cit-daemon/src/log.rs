@@ -82,7 +82,7 @@ pub fn write_fmt(prio: i32, args: fmt::Arguments<'_>) {
     let _ = stack.write_fmt(args);
     #[cfg(android_soong)]
     {
-        const TAG: &[u8] = b"CitSensorService\0";
+        const TAG: &[u8] = b"AlsCwbDaemon\0";
         let ptr = stack.finish_cstr();
         unsafe {
             __android_log_write(prio, TAG.as_ptr().cast(), ptr);
@@ -97,7 +97,7 @@ pub fn write_fmt(prio: i32, args: fmt::Arguments<'_>) {
             ANDROID_LOG_ERROR => 'E',
             _ => 'I',
         };
-        eprintln!("[CitSensorService][{lvl}] {}", stack.as_str());
+        eprintln!("[AlsCwbDaemon][{lvl}] {}", stack.as_str());
     }
 }
 

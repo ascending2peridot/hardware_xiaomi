@@ -19,12 +19,8 @@ use cit_daemon::disp_feature::{
     REGISTERED_DISP_EVENTS,
 };
 use cit_daemon::ffi::{
-    cit_rs_calibrate, cit_rs_channel_calibrate, cit_rs_collect_data, cit_rs_enable_log,
-    cit_rs_get_calibrated, cit_rs_get_config, cit_rs_get_hall_event, cit_rs_get_reg_data,
-    cit_rs_get_sensor_sn, cit_rs_init_hall_socket, cit_rs_mis_check, cit_rs_on_cwb_done,
-    cit_rs_on_cwb_done_ex, cit_rs_on_cwb_error, cit_rs_on_display_info, cit_rs_on_sensor_sample,
-    cit_rs_selftest, cit_rs_set_array_config, cit_rs_set_brightness, cit_rs_set_config,
-    cit_rs_trigger_cwb_dump, clear_runtime, install_runtime, DaemonRuntime,
+    cit_rs_on_cwb_done, cit_rs_on_cwb_done_ex, cit_rs_on_cwb_error, cit_rs_on_display_info,
+    cit_rs_on_sensor_sample, clear_runtime, install_runtime, DaemonRuntime,
 };
 use cit_daemon::ops::CitOps;
 use cit_daemon::workers::{spawn_cwb_dump_worker, PipelineEngine, QshWorkerHandle};
@@ -454,37 +450,7 @@ fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
     }));
     let cwb_worker = spawn_cwb_dump_worker(cwb_rx, engine.clone(), ops.clone());
 
-    // 1. Exercise all 16 `cit_rs_*` C ABI exports called by `shim/aidl_ndk_fallback.cpp`.
-    assert_eq!(cit_rs_init_hall_socket(false), ERR_OK);
-    assert_eq!(cit_rs_get_hall_event(), -1);
-    assert_eq!(cit_rs_calibrate(5, 1), ERR_NOT_SUP);
-    assert_eq!(cit_rs_channel_calibrate(5, 0, 1.0), ERR_NOT_SUP);
-    let mut cfg_buf = [0.0f32; 4];
-    assert_eq!(
-        unsafe { cit_rs_get_config(5, cfg_buf.as_mut_ptr(), cfg_buf.len(), LOCAL_CFG_CHANNEL_COEF, 4) },
-        ERR_OK
-    );
-    assert_eq!(cfg_buf[0], 1.297f32);
-    assert_eq!(cit_rs_set_config(5, LOCAL_CFG_CHANNEL_SCALE, 1.05), ERR_OK);
-    assert_eq!(cit_rs_selftest(5, 1), ERR_NOT_SUP);
-    assert_eq!(cit_rs_collect_data(5), ERR_NOT_SUP);
-    cit_rs_enable_log(true);
-    let mut cal_buf = [0u8; 32];
-    let cal_n = unsafe { cit_rs_get_calibrated(cal_buf.as_mut_ptr(), cal_buf.len()) };
-    assert_eq!(&cal_buf[..cal_n as usize], b"0");
-    assert_eq!(cit_rs_set_brightness(-5), ERR_INVAL); // F3 guard via C ABI
-    assert_eq!(cit_rs_set_brightness(269), ERR_OK);
-    let mut arr_buf = [1.0f32; 4];
-    assert_eq!(
-        unsafe { cit_rs_set_array_config(5, arr_buf.as_mut_ptr(), arr_buf.len(), 4) },
-        ERR_NOT_SUP
-    );
-    let mut sn_buf = [0u16; 8];
-    assert_eq!(unsafe { cit_rs_get_sensor_sn(5, sn_buf.as_mut_ptr(), sn_buf.len()) }, ERR_NOT_SUP);
-    assert_eq!(cit_rs_get_reg_data(5), ERR_NOT_SUP);
-    cit_rs_mis_check();
-
-    // 2. Drive display ON -> brightness -> AIDL triggerCwbDump -> unified cwb_dump worker -> CWB done -> sensor sample -> QSH lux!
+    // Drive display ON -> brightness -> CWB dump -> unified cwb_dump worker -> CWB done -> sensor sample -> QSH lux!
     let info_on = [-1, -1, -1, -1, 0, 1, -1, 0, 0, 0];
     let info_br = [-1, -1, 269, -1, 0, -1, -1, 0, 0, 0];
     unsafe {
@@ -492,8 +458,8 @@ fn test_c_abi_aidl_dispatch_and_unified_runtime_callbacks() {
         cit_rs_on_display_info(info_br.as_ptr(), 200, std::ptr::null_mut());
     }
     // 1st trigger dropped post-screen-on; 2nd submits handle 17 via unified `cwb_dump` worker!
-    assert_eq!(cit_rs_trigger_cwb_dump(0, 269, false), ERR_OK);
-    assert_eq!(cit_rs_trigger_cwb_dump(0, 269, false), ERR_OK);
+    assert_eq!(svc.trigger_cwb_dump(0, 269, false), ERR_OK);
+    assert_eq!(svc.trigger_cwb_dump(0, 269, false), ERR_OK);
     thread::sleep(Duration::from_millis(30));
     assert_eq!(*ops.submitted_handles.lock().unwrap(), vec![17]);
 

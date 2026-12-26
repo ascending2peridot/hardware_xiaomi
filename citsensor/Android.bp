@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// Clean-room CitSensorService (Rust core + native QSH/QMI + minimal C++ Display/HIDL/AIDL-NDK shim).
-// Zero dependency on libqsh, libsnsapi, libqmi_*, libprotobuf-cpp-lite, libjsoncpp,
+// Clean-room standalone under-OLED ALS + CWB daemon (`als-cwb-daemon`).
+// Rust core + native QRTR/QMI QSH + minimal C++ DisplayConfig/Gralloc/HIDL shim.
+// Zero AIDL stub, zero libqsh, libsnsapi, libqmi_*, libprotobuf-cpp-lite, libjsoncpp,
 // libtinyxml2, libmisight, xiaomi.system.hypsys, or any compiled citsensor blob.
 
 package {
@@ -55,15 +56,13 @@ rust_library_rlib {
     },
 }
 
-// Thin C++ bridge strictly for Android/QTI DisplayConfig, Gralloc, HIDL SensorService,
-// and our clean-room NDK AIDL server (`vendor.xiaomi.sensor.citsensorservice-V1-ndk`).
+// Thin C++ bridge strictly for Android/QTI DisplayConfig, Gralloc, and HIDL SensorService.
 cc_library_static {
     name: "libcit_bridge",
     device_specific: true,
     cpp_std: "c++20",
     local_include_dirs: ["shim/include"],
     srcs: [
-        "shim/aidl_ndk_fallback.cpp",
         "shim/display_cwb_bridge.cpp",
         "shim/sensor_hidl_bridge.cpp",
     ],
@@ -82,30 +81,21 @@ cc_library_static {
         "liblog",
         "libutils",
         "vendor.qti.hardware.display.config-V7-ndk",
-        "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
     ],
     cflags: [
         "-O2",
         "-Wall",
         "-Wextra",
         "-Werror",
-        "-DCIT_USE_NDK_AIDL_FALLBACK",
     ],
 }
 
-vintf_fragment {
-    name: "vendor.xiaomi.sensor.citsensorservice.aidl.xml",
-    src: "init/vendor.xiaomi.sensor.citsensorservice.aidl.xml",
-    device_specific: true,
-}
-
 rust_binary {
-    name: "vendor.xiaomi.sensor.citsensorservice.aidl",
+    name: "als-cwb-daemon",
     crate_name: "cit_daemon_bin",
     srcs: ["crates/cit-daemon/src/main.rs"],
     edition: "2021",
     device_specific: true,
-    relative_install_path: "hw",
     cfgs: ["android_soong"],
     flags: [
         "-C",
@@ -134,13 +124,8 @@ rust_binary {
         "liblog",
         "libutils",
         "vendor.qti.hardware.display.config-V7-ndk",
-        "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
     ],
-    init_rc: ["init/vendor.xiaomi.sensor.citsensorservice.aidl.rc"],
-    vintf_fragment_modules: ["vendor.xiaomi.sensor.citsensorservice.aidl.xml"],
-    required: [
-        "vendor.xiaomi.sensor.citsensorservice-V1-ndk",
-    ],
+    init_rc: ["init/als-cwb-daemon.rc"],
 }
 
 rust_test_host {

@@ -18,7 +18,7 @@
 
 #if defined(__ANDROID__)
 
-#define LOG_TAG "CitSensorService"
+#define LOG_TAG "AlsCwbDaemon"
 
 #include <aidl/android/hardware/common/NativeHandle.h>
 #include <aidl/android/hardware/graphics/allocator/AllocationResult.h>
@@ -28,6 +28,7 @@
 #include <aidl/vendor/qti/hardware/display/config/Rect.h>
 #include <android/binder_ibinder.h>
 #include <android/binder_manager.h>
+#include <android/binder_process.h>
 #include <android/hardware/graphics/common/1.2/types.h>
 #include <android/hardware/graphics/mapper/4.0/IMapper.h>
 #include <cutils/native_handle.h>
@@ -965,6 +966,12 @@ void cit_bridge_invoke_sensor_sample(float ch0,
     DisplayCwbManager::instance().invokeSensorSample(ch0, ch1, ch2, ch3, timestamp_ns);
 }
 
+void cit_bridge_run_binder_loop(void) {
+    ABinderProcess_setThreadPoolMaxThreadCount(2);
+    ABinderProcess_startThreadPool();
+    ABinderProcess_joinThreadPool();
+}
+
 }  // extern "C"
 
 #else  // Host stub build (`clang++ -fsyntax-only` without Android QTI headers)
@@ -1036,6 +1043,8 @@ void cit_bridge_invoke_sensor_sample(float ch0,
         fn(ch0, ch1, ch2, ch3, timestamp_ns, ud);
     }
 }
+
+void cit_bridge_run_binder_loop(void) {}
 
 }  // extern "C"
 

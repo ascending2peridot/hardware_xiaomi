@@ -64,7 +64,8 @@ int32_t cit_hidl_sensors_start(void);
 void cit_hidl_sensors_set_enabled(bool enabled);
 void cit_hidl_sensors_stop(void);
 
-int32_t cit_aidl_ndk_fallback_run(void);
+// Starts a 2-thread NDK Binder pool for inbound BnDisplayConfigCallback callbacks and blocks.
+void cit_bridge_run_binder_loop(void);
 
 #ifdef __cplusplus
 }

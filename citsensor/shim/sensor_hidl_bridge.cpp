@@ -10,7 +10,7 @@
 
 #if defined(__ANDROID__)
 
-#define LOG_TAG "CitSensorService"
+#define LOG_TAG "AlsCwbDaemon"
 
 #include <android/frameworks/sensorservice/1.0/IEventQueue.h>
 #include <android/frameworks/sensorservice/1.0/IEventQueueCallback.h>

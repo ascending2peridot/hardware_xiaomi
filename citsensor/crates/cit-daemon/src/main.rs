@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Clean-room `vendor.xiaomi.sensor.citsensorservice.aidl` entrypoint.
+//! Clean-room standalone `als-cwb-daemon` entrypoint.
 //! Deliberately does NOT install SIGSEGV/SIGFPE `_exit(0)` masks (F6 security fix)
 //! so crashes produce standard Android tombstones.
 
@@ -106,13 +106,13 @@ fn open_qsh_dispatcher() -> Arc<dyn QshDispatcher> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version") {
-        println!("vendor.xiaomi.sensor.citsensorservice.aidl clean-room 1.0.0");
+        println!("als-cwb-daemon clean-room 1.0.0");
         return;
     }
 
     let ops = Arc::new(AndroidCitOps::default());
     let panel = ops.panel_id;
-    cit_info!("CitSensorService clean-room 1.0.0 starting (panel={panel:?})");
+    cit_info!("als-cwb-daemon clean-room 1.0.0 starting (panel={panel:?})");
     let cfg_dir = Path::new(ODM_SENSOR_CONFIG_DIR);
     let cali_path = Path::new(PERSIST_CALI_PATH);
 
@@ -173,17 +173,10 @@ fn main() {
     #[cfg(android_soong)]
     {
         cit_info!(
-            "Startup complete (calibrated={}); registering ICitSensorService/default",
+            "Startup complete (calibrated={}); entering Binder callback loop",
             service.get_calibrated()
         );
-        if let Err(rc) = ffi::aidl_ndk_run() {
-            cit_error!("Fatal: ICitSensorService/default registration failed ({rc})");
-            display_worker.shutdown();
-            ffi::hidl_sensors_stop();
-            ffi::bridge_shutdown();
-            ffi::clear_runtime();
-            std::process::exit(1);
-        }
+        ffi::bridge_run_binder_loop();
     }
 
     #[cfg(not(android_soong))]

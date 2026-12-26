@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+service vendor.als-cwb /odm/bin/als-cwb-daemon
+    class late_start
+    user system
+    group system input
+    capabilities SYS_NICE
