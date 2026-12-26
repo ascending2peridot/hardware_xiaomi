@@ -326,7 +326,7 @@ class DisplayCwbManager {
                 }
             }
             for (const auto& s : slots_) {
-                if (s && s->handle_id == handle_id && s->raw_handle != nullptr) {
+                if (s && s->handle_id == handle_id && s->imported_buffer != nullptr) {
                     slot_ref = s;
                     break;
                 }
@@ -345,19 +345,25 @@ class DisplayCwbManager {
             eraseInflightLocked(handle_id);
         };
 
+        // Send the IMapper-imported handle (matching proprietary Xiaomi citsensor) rather than
+        // raw_handle: QTI's IDisplayConfig::setCWBOutputBuffer runs gralloc::ValidateAndMap() on
+        // dupFromAidl(buffer) without unmapping base_metadata on completion/error, so sending a
+        // raw handle (base_metadata == 0) leaks one 32 KB metadata VMA per frame in composer.
+        const auto* send_handle =
+            static_cast<const native_handle_t*>(slot_ref->imported_buffer);
         NativeHandle nh{};
-        nh.fds.reserve(static_cast<size_t>(slot_ref->raw_handle->numFds));
-        for (int i = 0; i < slot_ref->raw_handle->numFds; ++i) {
-            int dup_fd = fcntl(slot_ref->raw_handle->data[i], F_DUPFD_CLOEXEC, 0);
+        nh.fds.reserve(static_cast<size_t>(send_handle->numFds));
+        for (int i = 0; i < send_handle->numFds; ++i) {
+            int dup_fd = fcntl(send_handle->data[i], F_DUPFD_CLOEXEC, 0);
             if (dup_fd < 0) {
                 rollback_inflight();
                 return -9;  // -EBADF
             }
             nh.fds.emplace_back(dup_fd);
         }
-        nh.ints.reserve(static_cast<size_t>(slot_ref->raw_handle->numInts));
-        for (int i = 0; i < slot_ref->raw_handle->numInts; ++i) {
-            nh.ints.push_back(slot_ref->raw_handle->data[slot_ref->raw_handle->numFds + i]);
+        nh.ints.reserve(static_cast<size_t>(send_handle->numInts));
+        for (int i = 0; i < send_handle->numInts; ++i) {
+            nh.ints.push_back(send_handle->data[send_handle->numFds + i]);
         }
 
         Rect roi{};
@@ -442,9 +448,11 @@ class DisplayCwbManager {
             rh = roi_h_;
             if (!buffer.ints.empty()) {
                 for (const auto& s : slots_) {
-                    if (s && s->raw_handle != nullptr &&
-                        static_cast<size_t>(s->raw_handle->numInts) == buffer.ints.size() &&
-                        std::memcmp(&s->raw_handle->data[s->raw_handle->numFds], buffer.ints.data(),
+                    const auto* h =
+                        s ? static_cast<const native_handle_t*>(s->imported_buffer) : nullptr;
+                    if (h != nullptr &&
+                        static_cast<size_t>(h->numInts) == buffer.ints.size() &&
+                        std::memcmp(&h->data[h->numFds], buffer.ints.data(),
                                     buffer.ints.size() * sizeof(int32_t)) == 0) {
                         handle_id = s->handle_id;
                         slot_ref = s;
